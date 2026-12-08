@@ -1,0 +1,121 @@
+# TechShop trên server: Komodo chạy file này như một Stack trên VM Docker.
+# Image do CI build và đẩy lên GHCR, server chỉ kéo về, không build.
+#
+# Chưa có tên miền:  máy có Tailscale ──> IP LAN của VM:FE_PORT ──> fe (Nginx) ──/api──> be
+# Có tên miền:       Cloudflare ──tunnel──> cloudflared ──> Traefik có sẵn ──> fe ──/api──> be
+#
+# Stack không mang Traefik hay chứng chỉ riêng: Traefik và cloudflared là hạ tầng dùng chung
+# trên server, Cloudflare giữ HTTPS. Biến môi trường đặt trong ô Environment của Stack trên
+# Komodo, mẫu ở deploy/.env.example; Komodo ghi chúng ra tệp .env cạnh file này.
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?Chưa đặt DB_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME:-techshop}
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+    # Chỉ mở ở 127.0.0.1 của server: xem DB bằng SSH tunnel qua Tailscale, không lộ ra Internet.
+    ports:
+      - "127.0.0.1:3307:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  kafka:
+    image: apache/kafka:3.9.0
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_HEAP_OPTS: "-Xmx256m -Xms256m"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 15s
+      retries: 10
+      start_period: 20s
+
+  be:
+    image: ${IMAGE_REGISTRY:-ghcr.io/twelveti}/techshop-be:${BE_TAG:-latest}
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    # Các biến gắn với mạng Docker và tên miền, ghi đè giá trị trong .env.
+    environment:
+      NODE_ENV: production
+      HOST_NAME: 0.0.0.0
+      PORT: 3000
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: root
+      KAFKA_ENABLED: "true"
+      KAFKA_BROKERS: kafka:9092
+      # Địa chỉ người dùng gõ vào trình duyệt: http://IP-LAN:cổng lúc chưa có tên miền,
+      # https://ten-mien khi đã có. Link xác minh email, VNPay, Google đều ghép từ đây.
+      APP_URL: ${PUBLIC_URL:?Chưa đặt PUBLIC_URL}
+      FRONTEND_URL: ${PUBLIC_URL}
+      GOOGLE_REDIRECT_URI: ${PUBLIC_URL}/api/v1/auth/google/callback
+      # FE và BE chung một địa chỉ nên lax là đủ. Secure chỉ bật khi đã chạy HTTPS,
+      # vì trình duyệt bỏ cookie Secure trên http://IP và F5 sẽ bị đăng xuất.
+      COOKIE_SAME_SITE: lax
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      # Backend chỉ tin một chặng là Nginx; Nginx đã lấy IP thật từ Cloudflare.
+      TRUST_PROXY: 1
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  fe:
+    image: ${IMAGE_REGISTRY:-ghcr.io/twelveti}/techshop-fe:${FE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      BACKEND_UPSTREAM: be:3000
+    # Cổng vào lúc chưa có tên miền: http://IP-LAN-cua-VM:FE_PORT qua Tailscale.
+    # Có tên miền rồi vẫn giữ được, tiện vào thẳng khi Cloudflare trục trặc.
+    ports:
+      - "${FE_PORT:-8080}:8080"
+    networks:
+      - default
+      - traefik
+    # Traefik có sẵn trên server đọc các nhãn này để đưa tên miền vào container fe.
+    # cloudflared gửi HTTP thường tới Traefik, nên router không cần TLS hay certresolver.
+    labels:
+      - traefik.enable=${TRAEFIK_ENABLE:-false}
+      - traefik.docker.network=${TRAEFIK_NETWORK:-traefik}
+      - traefik.http.routers.techshop.rule=Host(`${DOMAIN:-techshop.invalid}`)
+      - traefik.http.routers.techshop.entrypoints=${TRAEFIK_ENTRYPOINT:-web}
+      - traefik.http.services.techshop.loadbalancer.server.port=8080
+    depends_on:
+      be:
+        condition: service_healthy
+
+networks:
+  # Mạng của Traefik dùng chung, do hạ tầng tạo sẵn; stack chỉ gắn fe vào.
+  traefik:
+    external: true
+    name: ${TRAEFIK_NETWORK:-traefik}
+
+volumes:
+  mysql-data:
+  kafka-data:

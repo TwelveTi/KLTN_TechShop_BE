@@ -29,4 +29,9 @@ USER node
 
 EXPOSE 3000
 
+# Gọi một API thật có chạm DB, để "healthy" nghĩa là app trả lời được chứ không chỉ còn sống.
+# Docker Compose dựa vào trạng thái này để chờ backend sẵn sàng rồi mới bật frontend.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/v1/products?limit=1').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
 CMD ["node", "index.js"]

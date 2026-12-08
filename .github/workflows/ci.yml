@@ -2,6 +2,7 @@ name: CI
 
 # Sáu chặng nối tiếp: build → lint → test → quét bảo mật → Docker → triển khai.
 # Chặng sau chỉ chạy khi chặng trước xanh, nên log đọc được như một đường ống.
+# Trên main: chặng 5 đẩy image lên GHCR, chặng 6 vào Tailscale rồi gọi Komodo deploy lên server.
 
 on:
   push:
@@ -120,62 +121,109 @@ jobs:
     name: 5 · Docker
     needs: [lint, test, security]
     runs-on: ubuntu-latest
+    # Ghi package lên GHCR bằng GITHUB_TOKEN, không cần token riêng.
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Dựng image
-        run: docker build -t techshop-be:${{ github.sha }} .
+      # GHCR bắt tên image viết thường, mà tên tài khoản GitHub có chữ hoa.
+      - name: Đặt tên image
+        id: img
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/techshop-be" >> "$GITHUB_OUTPUT"
 
-      # Quét chính image sẽ chạy trên môi trường công khai, không chỉ quét mã nguồn.
-      # `ignore-unfixed` để chỉ chặn ở những lỗ hổng thật sự vá được.
+      - name: Dựng image
+        run: >
+          docker build
+          --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          --label org.opencontainers.image.revision=${{ github.sha }}
+          -t ${{ steps.img.outputs.name }}:${{ github.sha }}
+          -t ${{ steps.img.outputs.name }}:latest .
+
+      # Quét chính image sẽ chạy trên server, trước khi đẩy đi.
       - name: Trivy quét image
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: techshop-be:${{ github.sha }}
+          image-ref: ${{ steps.img.outputs.name }}:${{ github.sha }}
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
 
+      # Chỉ push lên main mới đẩy image: nhánh khác và pull request chỉ kiểm tra build được.
+      - name: Đăng nhập GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Đẩy image lên GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          docker push ${{ steps.img.outputs.name }}:${{ github.sha }}
+          docker push ${{ steps.img.outputs.name }}:latest
+
   deploy:
-    name: 6 · Triển khai staging
+    name: 6 · Triển khai lên server
     needs: docker
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
-    environment: staging
+    environment: production
+    env:
+      KOMODO_URL: ${{ vars.KOMODO_URL }}
+      KOMODO_STACK: ${{ vars.KOMODO_STACK || 'techshop' }}
+      PUBLIC_URL: ${{ vars.PUBLIC_URL }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      # Chưa cấu hình token thì bỏ qua chứ không báo đỏ: đường ống vẫn phải dùng
-      # được trước khi tài khoản Railway sẵn sàng.
-      # `--ci` chờ Railway build xong và báo đỏ nếu build hỏng; `--service` vì project có cả MySQL.
-      - name: Đẩy lên Railway
-        id: railway
+      # Thiếu secret thì bỏ qua chứ không báo đỏ, để đường ống dùng được trước khi server sẵn sàng.
+      - name: Kiểm tra cấu hình
+        id: cfg
         env:
-          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-          RAILWAY_SERVICE: ${{ vars.RAILWAY_SERVICE }}
+          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
         run: |
-          if [ -z "$RAILWAY_TOKEN" ]; then
-            echo "::warning::Chưa có RAILWAY_TOKEN trong secrets, bỏ qua bước triển khai."
+          if [ -z "$TS_OAUTH_CLIENT_ID" ] || [ -z "$KOMODO_API_KEY" ] || [ -z "$KOMODO_URL" ]; then
+            echo "::warning::Thiếu TS_OAUTH_CLIENT_ID, KOMODO_API_KEY hoặc KOMODO_URL, bỏ qua bước triển khai."
             exit 0
           fi
-          npx -y @railway/cli@latest up --ci --service "${RAILWAY_SERVICE:-techshop-be}"
-          echo "deployed=true" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
-      # Gọi thử API sau khi deploy: chặng này chỉ xanh khi staging thật sự trả lời.
-      - name: Kiểm tra staging còn sống
-        if: steps.railway.outputs.deployed == 'true' && vars.STAGING_API_URL != ''
+      # Komodo chỉ vào được qua Tailscale, nên máy chạy CI vào tailnet tạm thời bằng một node tag:ci.
+      # --accept-routes để đi qua subnet router tới IP LAN của server.
+      - name: Vào Tailscale
+        if: steps.cfg.outputs.ready == 'true'
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          args: --accept-routes
+
+      # Komodo kéo image :latest mới về rồi chạy lại riêng service be.
+      - name: Gọi Komodo deploy service be
+        if: steps.cfg.outputs.ready == 'true'
         env:
-          STAGING_API_URL: ${{ vars.STAGING_API_URL }}
+          KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
+          KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
         run: |
+          curl -fsS -X POST "$KOMODO_URL/execute" \
+            -H "Content-Type: application/json" \
+            -H "X-Api-Key: $KOMODO_API_KEY" \
+            -H "X-Api-Secret: $KOMODO_API_SECRET" \
+            -d "{\"type\":\"DeployStack\",\"params\":{\"stack\":\"$KOMODO_STACK\",\"services\":[\"be\"]}}"
+
+      # Gọi thử API qua PUBLIC_URL: chặng này chỉ xanh khi site thật sự trả lời.
+      - name: Kiểm tra site còn sống
+        if: steps.cfg.outputs.ready == 'true' && env.PUBLIC_URL != ''
+        run: |
+          sleep 20
           for i in $(seq 1 20); do
-            if curl -fsS "$STAGING_API_URL/api/v1/products?limit=1" > /dev/null; then
-              echo "Staging trả lời sau $i lần thử."
+            if curl -fsS "$PUBLIC_URL/api/v1/products?limit=1" > /dev/null; then
+              echo "Site trả lời sau $i lần thử."
               exit 0
             fi
             sleep 15
           done
-          echo "::error::Staging không trả lời sau 5 phút."
+          echo "::error::Site không trả lời sau 5 phút."
           exit 1
