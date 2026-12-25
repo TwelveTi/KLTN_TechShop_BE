@@ -25,12 +25,7 @@ function cosineSimilarity(a, b) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Free tier limits embedding to 100 units/minute regardless of how many HTTP
-// calls that's split across. A 429 here is routine, not exceptional, so it is
-// retried using Google's own `retryDelay` — but only up to `maxWaitMs` per
-// attempt. The seed script can afford to sit out a 60s quota window; a live
-// advisor request cannot, and should fall through to an empty result rather
-// than hold the shopper's request hostage to a batch-sized wait.
+// Hết hạn mức embed (429) thì chờ theo `retryDelay` của Google rồi thử lại.
 async function embedWithRetry(fn, { retries = 4, maxWaitMs = 60000 } = {}) {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -51,9 +46,7 @@ async function embedWithRetry(fn, { retries = 4, maxWaitMs = 60000 } = {}) {
   }
 }
 
-// Query-time embedding: one short retry, then give up. This runs inside a
-// live advisor request, so it must fail fast — an empty knowledge-base result
-// is a fine answer, a request that hangs for a quota window is not.
+// Embed câu hỏi: thử lại một lần ngắn rồi bỏ, không để khách chờ.
 async function embedText(text, taskType = "RETRIEVAL_QUERY") {
   const client = getClient();
   const result = await embedWithRetry(
@@ -68,10 +61,7 @@ async function embedText(text, taskType = "RETRIEVAL_QUERY") {
   return result.embeddings[0].values;
 }
 
-// `embedContent` takes an array of strings directly — there is no separate
-// batch method on this SDK. One `taskType` applies to every string in the call.
-// Runs only from the offline seed script, so the generous default retry budget
-// (full quota wait, several attempts) is fine here.
+// Embed nhiều đoạn một lần, chỉ dùng trong script seed.
 async function embedBatch(texts, taskType = "RETRIEVAL_DOCUMENT") {
   const client = getClient();
   const result = await embedWithRetry(() =>

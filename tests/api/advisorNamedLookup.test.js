@@ -88,3 +88,40 @@ test("tên không có trong kho được báo trong notFound để model nói th
   assert.equal(result.payload.count, 0);
   assert.deepEqual(result.payload.notFound, ["iPhone 99 Pro Max"]);
 });
+
+// Ca 20/12: "Google Pixel 9 Pro" bị khớp nhầm thành "Pixel 8 Pro" vì số "9" bị bỏ khi tách từ.
+test("đời máy và phiên bản phải khớp, sai đời thì báo notFound chứ không lấy máy gần giống", async () => {
+  const category = await db.Category.create({ name: "Điện thoại", slug: "dien-thoai" });
+  const make = async (brandName, name) => {
+    const [brand] = await db.Brand.findOrCreate({
+      where: { slug: brandName.toLowerCase() },
+      defaults: { name: brandName },
+    });
+    return db.Product.create({
+      categoryId: category.id,
+      brandId: brand.id,
+      name,
+      slug: name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      basePrice: 20000000,
+      stockQuantity: 5,
+      status: "ACTIVE",
+    });
+  };
+
+  await make("Google", "Google Pixel 8 Pro (12GB / 256GB)");
+  await make("Apple", "Apple iPad Pro 12.9 inch M2 (Wi-Fi / 128GB)");
+  await make("Apple", "Apple iPhone 14 (128GB)");
+  const s24 = await make("Samsung", "Samsung Galaxy S24 5G (8GB / 256GB)");
+  await make("Samsung", "Samsung Galaxy S24 Ultra 5G");
+
+  const lookup = (name) => aiService.runTool({ name: "find_products_by_name", args: { names: [name] } });
+
+  for (const name of ["Google Pixel 9 Pro", "iPhone 14 Pro Max", "iPhone 16"]) {
+    const result = await lookup(name);
+    assert.equal(result.payload.count, 0, `${name} không được khớp máy khác đời`);
+    assert.deepEqual(result.payload.notFound, [name]);
+  }
+
+  const base = await lookup("Samsung S24");
+  assert.deepEqual(base.products.map((product) => product.id), [s24.id], "không nêu Ultra thì lấy bản thường");
+});

@@ -1,28 +1,11 @@
 const { Op, fn, col, where: sqlWhere } = require("sequelize");
 const db = require("../models");
 
-// Data-access for the AI advisor.
-//
-// Every product fact the assistant is allowed to state comes from this file.
-// The service never lets the model name a product, quote a price or invent a
-// specification: it hands the model rows this repository returned and asks it
-// to explain them (BE README 7.0.1). That rule is only enforceable if there is
-// exactly one place product facts can enter the conversation, and this is it.
+// Truy cập dữ liệu cho trợ lý AI: mọi thông tin sản phẩm model nhận đều đi qua đây.
 class AiRepository {
   // ── Vocabulary ────────────────────────────────────────────────────────────
 
-  /**
-   * What the model is allowed to filter on: leaf categories, their comparable
-   * specifications, and the brands actually carried.
-   *
-   * Without this the model invents filter keys. It will ask for `ram_gb` or
-   * `screen_size` because those are plausible names, and every one of them
-   * matches nothing. Handing it the real keys with their unit and dataType
-   * turns a guess into a lookup.
-   *
-   * Only `isComparable` definitions are exposed — that flag exists precisely to
-   * mark the specs that mean something when compared across products.
-   */
+  // Danh mục, thông số so sánh được và thương hiệu mà model được phép lọc.
   async findFilterVocabulary() {
     const [categories, brands, counts] = await Promise.all([
       db.Category.findAll({
@@ -53,8 +36,7 @@ class AiRepository {
 
     const directCount = new Map(counts.map((row) => [row.categoryId, Number(row.total)]));
 
-    // A parent's reach includes its children, because `searchProducts` widens a
-    // parent slug to its subtree.
+    // Danh mục cha tính cả sản phẩm của danh mục con.
     const reachableCount = (category) =>
       (directCount.get(category.id) || 0) +
       categories
@@ -62,22 +44,14 @@ class AiRepository {
         .reduce((sum, child) => sum + (directCount.get(child.id) || 0), 0);
 
     return {
-      // Empty categories are withheld on purpose. Offering the model a slug it
-      // can never match is not a neutral omission — it actively misleads: asked
-      // for a programming laptop it will reach for `laptop-van-phong` because
-      // the name fits, get nothing back, and spend the remaining tool turns
-      // guessing at neighbours. Every filter value handed over must be one that
-      // can return a row.
+      // Bỏ danh mục rỗng để model không lọc vào chỗ không có hàng.
       categories: categories
         .filter((category) => reachableCount(category) > 0)
         .map((category) => ({
           slug: category.slug,
           name: category.name,
           productCount: reachableCount(category),
-          // The parent link is what lets the prompt render a tree instead of a
-          // flat list. Without it the model cannot tell that searching
-          // `laptop-may-tinh` already covered `laptop-gaming`, so it searches
-          // both and burns a tool turn re-finding what it had.
+          // Giữ liên kết cha để prompt vẽ được cây danh mục.
           parentSlug: categories.find((other) => other.id === category.parentId)?.slug || null,
           isLeaf: categories.every((other) => other.parentId !== category.id),
           specs: (category.specificationDefinitions || [])
@@ -96,23 +70,7 @@ class AiRepository {
 
   // ── Grounding query ───────────────────────────────────────────────────────
 
-  /**
-   * The only way products reach the model.
-   *
-   * Scalar constraints (category, brand, price, stock) run in SQL. Numeric and
-   * text spec constraints are applied in memory afterwards, because a spec
-   * filter is a row in `product_specifications` and an AND across three specs
-   * would need three self-joins to express. The catalogue of a shop this size
-   * is small enough that filtering the candidates in memory is cheaper than the
-   * query it replaces — the same trade-off `recommendationRepository` already
-   * makes, for the same reason.
-   *
-   * `specFilters` only ever touch `value_number` (numeric ops) or `value_text`
-   * (`contains`). A NUMBER definition whose row has a NULL `value_number` is
-   * treated as not matching rather than as a text fallback: falling back would
-   * silently compare "16GB" as a string and hand the shopper a wrong answer,
-   * which is the bug 5.3.1 was fixed to remove.
-   */
+  // Tìm sản phẩm theo điều kiện: lọc cơ bản bằng SQL, lọc thông số trong bộ nhớ.
   async searchProducts({
     categorySlug = null,
     brandNames = [],
@@ -129,8 +87,7 @@ class AiRepository {
       where.stockQuantity = { [Op.gt]: 0 };
     }
 
-    // Price ranges are quoted against what the shopper would actually pay, so
-    // a product on sale must be judged by its sale price, not its list price.
+    // Lọc giá theo giá khách thực trả, tính cả giá khuyến mãi.
     const effectivePrice = fn("COALESCE", col("Product.sale_price"), col("Product.base_price"));
     const priceBounds = [];
     if (minPrice !== null) {
@@ -145,9 +102,7 @@ class AiRepository {
 
     const categoryIds = categorySlug ? await this.resolveCategoryIds(categorySlug) : null;
     if (categoryIds) {
-      // An empty array here means the model named a category that does not
-      // exist. Returning no rows is correct: inventing a fallback category
-      // would answer a question the shopper never asked.
+      // Danh mục không tồn tại thì trả rỗng.
       where.categoryId = categoryIds;
     }
 
@@ -189,9 +144,7 @@ class AiRepository {
         "averageRating",
         "reviewCount",
       ],
-      // Generous cap: this is the pool the spec filters then narrow, not the
-      // answer. Cutting it to `limit` here would drop products that match the
-      // specs in favour of ones that merely sort well.
+      // Lấy dư để lọc thông số xong vẫn đủ kết quả.
       limit: 200,
     });
 
@@ -205,17 +158,7 @@ class AiRepository {
       .map((product) => shapeProduct(product, specsByProduct[product.id] || {}));
   }
 
-  /**
-   * Tra sản phẩm theo TÊN người dùng gõ, cho tính năng so sánh.
-   *
-   * Không dùng `LIKE '%tên%'`: khách gõ "macbook air m2" còn trong kho là
-   * "Apple MacBook Air 13.6 inch M2 (8GB / 256GB SSD)" — không chuỗi con nào
-   * khớp. Nên chấm điểm theo TỪ: tên nào phủ được nhiều từ khoá nhất thì thắng.
-   *
-   * Nạp cả catalogue rồi lọc trong bộ nhớ. Với vài chục sản phẩm thì một truy
-   * vấn rẻ hơn hẳn việc dựng một câu SQL mờ, và độ chính xác cao hơn nhiều — đây
-   * cũng là đánh đổi `searchProducts` đã chọn, cùng lý do.
-   */
+  // Tra sản phẩm theo tên khách gõ, chấm điểm theo từ, dùng cho so sánh.
   async findProductsByNames(names, { limit = 4 } = {}) {
     if (!Array.isArray(names) || names.length === 0) {
       return [];
@@ -228,10 +171,7 @@ class AiRepository {
         "name",
         "slug",
         "shortDescription",
-        // Mô tả dài CHỈ nạp ở đường tra theo tên, không ở `searchProducts`.
-        // Đây là nguyên liệu để nói ưu/nhược điểm, mà so sánh thì tối đa 4 sản
-        // phẩm; `searchProducts` trả về hàng chục nên đưa vào đó là nhân số
-        // token lên nhiều lần cho một thứ không ai đọc.
+        // Chỉ nạp mô tả dài khi tra theo tên.
         "description",
         "basePrice",
         "salePrice",
@@ -264,28 +204,43 @@ class AiRepository {
       const tokens = tokenize(raw);
       if (tokens.length === 0) continue;
 
+      // Từ nhận dạng: hãng hoặc dòng máy đứng đầu, sau khi bỏ từ chỉ loại hàng.
+      const anchor = tokens.find((token) => !hasDigit(token) && !NAME_FILLER.has(token));
+
+      const askedVariants = tokens.filter((token) => VARIANT_WORDS.has(token));
+
       let best = null;
-      let bestScore = 0;
+      let bestRank = null;
 
       for (const product of rows) {
-        // Mỗi sản phẩm chỉ khớp một tên: không có dòng này thì "iPhone 15" và
-        // "iPhone 15 Pro Max" cùng trỏ về một sản phẩm và bảng so sánh có hai
-        // cột giống hệt nhau.
+        // Mỗi sản phẩm chỉ khớp một tên.
         if (used.has(product.id)) continue;
 
         const haystack = tokenize(`${product.name} ${product.brand?.name || ""}`);
-        const hits = tokens.filter((token) => haystack.some((word) => word.includes(token))).length;
-        const score = hits / tokens.length;
 
-        if (score > bestScore) {
-          bestScore = score;
+        // Mã đời máy phải khớp hết, nếu không "Pixel 9 Pro" bị nhận nhầm thành "Pixel 8 Pro".
+        if (tokens.some((token) => hasDigit(token) && !matchesToken(token, haystack))) continue;
+        // Thiếu từ nhận dạng là khác dòng máy: "iPhone 16" không được khớp "Acer Helios 16".
+        if (anchor && !matchesToken(anchor, haystack)) continue;
+        // Khách nêu phiên bản thì sản phẩm phải có: "iPhone 14 Pro Max" không phải "iPhone 14".
+        if (askedVariants.some((variant) => !haystack.includes(variant))) continue;
+
+        const hits = tokens.filter((token) => matchesToken(token, haystack)).length;
+        // Ngang điểm thì ưu tiên bản khách hỏi: "S24" ra bản thường, không ra Ultra.
+        const rank = [
+          hits / tokens.length,
+          -haystack.filter((word) => VARIANT_WORDS.has(word) && !tokens.includes(word)).length,
+          hits / haystack.length,
+        ];
+
+        if (!bestRank || isBetterRank(rank, bestRank)) {
+          bestRank = rank;
           best = product;
         }
       }
 
-      // Ngưỡng một nửa số từ. Thấp hơn thì "so sánh cái nào tốt" cũng khớp bừa
-      // một sản phẩm nào đó và model sẽ so sánh thứ khách không hề nhắc tới.
-      if (best && bestScore >= 0.5) {
+      // Phải khớp ít nhất một nửa số từ.
+      if (best && bestRank[0] >= 0.5) {
         used.add(best.id);
         picked.push(best);
       }
@@ -305,20 +260,7 @@ class AiRepository {
     );
   }
 
-  /**
-   * Vài đánh giá tiêu biểu của mỗi sản phẩm — nguyên liệu để nói ƯU/NHƯỢC ĐIỂM.
-   *
-   * Bảng thông số nói được máy nào nhiều RAM hơn, nhưng không nói được máy nào
-   * nóng, máy nào loa bé, máy nào pin tụt nhanh sau vài tháng. Thứ đó nằm trong
-   * lời khách đã mua, và trước thay đổi này nó chưa bao giờ tới được model —
-   * nên khi bị bảo "nêu ưu nhược điểm", model chỉ có hai đường: đọc lại chính
-   * con số vừa nêu, hoặc lấy từ kiến thức nội tại của nó. Cả hai đều là thứ
-   * mục 7.0.1 tồn tại để chặn.
-   *
-   * **Lấy cả hai phía, không lấy ngẫu nhiên.** Đánh giá cao nhất và thấp nhất,
-   * chứ không phải mới nhất: một sản phẩm 5 review 5 sao thì "mới nhất" cho ra
-   * năm lời khen và model sẽ không có gì để viết vào phần nhược điểm.
-   */
+  // Lấy review được khen nhất và chê nhất của mỗi sản phẩm.
   async findRepresentativeReviews(productIds, { perProduct = 3 } = {}) {
     if (productIds.length === 0) {
       return {};
@@ -343,15 +285,12 @@ class AiRepository {
       (byProduct[row.productId] = byProduct[row.productId] || []).push({
         rating: row.rating,
         title: row.title || null,
-        // Cắt ngắn: một review dài không mang thêm tín hiệu nào so với vài câu
-        // đầu, và bốn sản phẩm nhân ba review nhân độ dài đầy đủ là một phần
-        // đáng kể của ngân sách context.
+        // Cắt ngắn review để tiết kiệm token.
         content: content.length > 240 ? `${content.slice(0, 240)}…` : content,
       });
     }
 
-    // Đã sắp theo rating giảm dần, nên lấy từ hai đầu là được khen nhất và chê
-    // nhất. Với `perProduct = 3`: hai đầu trên, một đầu dưới.
+    // Lấy từ hai đầu danh sách đã sắp theo số sao.
     for (const [productId, list] of Object.entries(byProduct)) {
       if (list.length <= perProduct) continue;
 
@@ -383,13 +322,7 @@ class AiRepository {
     return [category.id, ...children.map((child) => child.id)];
   }
 
-  /**
-   * Comparable specs keyed by product, then by definition key.
-   *
-   * Both the typed value and the display text are kept. The filters compare the
-   * typed one; the model is shown the text, so it repeats "16GB DDR5" the way
-   * the product page words it instead of rendering a bare 16.
-   */
+  // Thông số so sánh được của từng sản phẩm, giữ cả số lẫn chữ hiển thị.
   async findComparableSpecs(productIds) {
     if (productIds.length === 0) {
       return {};
@@ -435,20 +368,7 @@ class AiRepository {
     return db.AiConversation.create({ userId, sessionId, conversationType, title });
   }
 
-  /**
-   * The most recent turns, returned oldest first.
-   *
-   * The two orderings are the whole point. `LIMIT` has to run against `DESC` to
-   * take the NEWEST rows — pairing it with `ASC` silently keeps the first 20
-   * messages of the thread and drops everything the shopper just said, which is
-   * the exact opposite of context. The reverse afterwards restores chronology,
-   * because the model reads a conversation forwards.
-   *
-   * TOOL rows are excluded: that traffic is persisted for the evaluation
-   * chapter, not to be replayed. Feeding a stale product list back as context
-   * would let the model answer a new question from an old query's rows, which is
-   * grounding in name only.
-   */
+  // Các lượt gần nhất theo thứ tự cũ → mới, không kèm tin TOOL.
   async findMessages(conversationId, { limit = 20 } = {}) {
     const rows = await db.AiMessage.findAll({
       where: { conversationId, role: { [Op.in]: ["USER", "ASSISTANT"] } },
@@ -465,14 +385,7 @@ class AiRepository {
     return db.AiMessage.create(payload);
   }
 
-  /**
-   * Danh sách hội thoại của một người, mới nhất trước.
-   *
-   * Chủ sở hữu được xác định giống hệt `resolveConversation` trong service:
-   * người đã đăng nhập theo `userId`, khách vãng lai theo `sessionId`. Truyền
-   * cả hai vào một câu `OR` sẽ để lộ hội thoại của người khác trên cùng một
-   * máy, nên hai trường hợp là hai nhánh tách bạch.
-   */
+  // Hội thoại của một người, mới nhất trước.
   findConversations({ userId, sessionId, limit = 50 }) {
     const where = userId
       ? { userId, status: "ACTIVE" }
@@ -487,13 +400,7 @@ class AiRepository {
     });
   }
 
-  /**
-   * Lượt hỏi đáp của một hội thoại, kèm sản phẩm đã gợi ý ở từng lượt.
-   *
-   * `ai_recommended_products` được đọc riêng thay vì join: một tin nhắn có tối
-   * đa chục sản phẩm, và join vào sẽ nhân dòng tin nhắn lên rồi phải gộp lại
-   * bằng tay. Hai truy vấn nhỏ dễ đọc hơn một truy vấn phải sửa sau.
-   */
+  // Tin nhắn của hội thoại kèm sản phẩm đã gợi ý ở từng lượt.
   async findConversationMessages(conversationId) {
     const messages = await db.AiMessage.findAll({
       where: { conversationId, role: { [Op.in]: ["USER", "ASSISTANT"] } },
@@ -520,8 +427,7 @@ class AiRepository {
     const productsByMessage = {};
     links.forEach((link) => {
       const card = cards[link.productId];
-      // Sản phẩm đã bị xoá khỏi catalogue thì bỏ qua: hiện lại một thẻ trỏ vào
-      // hư không còn tệ hơn là một câu trả lời cũ thiếu mất thẻ.
+      // Bỏ qua sản phẩm đã bị xoá.
       if (card) {
         (productsByMessage[link.messageId] = productsByMessage[link.messageId] || []).push(card);
       }
@@ -575,14 +481,7 @@ class AiRepository {
     }, {});
   }
 
-  /**
-   * Đóng một hội thoại.
-   *
-   * Đặt `status = CLOSED` chứ không xoá hẳn: `ai_messages` và
-   * `ai_recommended_products` là dữ liệu của chương Đánh giá — bao nhiêu lượt
-   * hỏi, AI đã truy vấn gì, gợi ý sản phẩm nào. Cho người dùng xoá thật là tự
-   * tay bốc hơi mẫu đo giữa lúc đang làm luận văn.
-   */
+  // Đóng hội thoại bằng cách đặt CLOSED, không xoá dữ liệu.
   async closeConversation(conversationId) {
     const [affected] = await db.AiConversation.update(
       { status: "CLOSED" },
@@ -612,13 +511,7 @@ class AiRepository {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-/**
- * Chuỗi → danh sách từ để so khớp tên sản phẩm.
- *
- * Bỏ dấu tiếng Việt vì khách gõ "dien thoai" cũng phải khớp "Điện Thoại", và bỏ
- * mọi ký tự không phải chữ/số để "M3 Pro" khớp được với "(M3 Pro)". Từ một ký tự
- * bị loại: chúng khớp với gần như mọi thứ và chỉ làm loãng điểm.
- */
+// Chuỗi → danh sách từ không dấu để so khớp tên.
 const tokenize = (value) =>
   String(value || "")
     .toLowerCase()
@@ -626,7 +519,32 @@ const tokenize = (value) =>
     .replace(/[̀-ͯ]/g, "")
     .replace(/đ/g, "d")
     .split(/[^a-z0-9]+/)
-    .filter((word) => word.length > 1);
+    // Giữ số một chữ số như "9" trong "Pixel 9": đó là đời máy, không phải từ thừa.
+    .filter((word) => word.length > 1 || /^\d$/.test(word));
+
+const hasDigit = (word) => /\d/.test(word);
+
+// Từ chỉ loại hàng hoặc từ nối trong câu hỏi, không dùng làm từ nhận dạng sản phẩm.
+const NAME_FILLER = new Set([
+  "laptop", "gaming", "dien", "thoai", "smartphone", "phone", "tai", "nghe", "ban", "phim", "chuot",
+  "man", "hinh", "loa", "dong", "ho", "may", "tinh", "bang", "tablet", "the", "chiec", "cai", "con",
+  "so", "sanh", "voi", "va", "hay", "compare", "with", "and", "vs", "versus", "khong", "day",
+]);
+
+// Từ chỉ phiên bản trong cùng dòng máy.
+const VARIANT_WORDS = new Set(["pro", "max", "ultra", "plus", "mini", "fe", "lite", "air"]);
+
+/** So hai bộ điểm theo thứ tự từng phần tử, lớn hơn là tốt hơn. */
+const isBetterRank = (rank, other) => {
+  const index = rank.findIndex((value, i) => value !== other[i]);
+  return index !== -1 && rank[index] > other[index];
+};
+
+// Mã máy có số phải khớp nguyên từ: "15" không khớp "150".
+const matchesToken = (token, haystack) =>
+  hasDigit(token)
+    ? haystack.some((word) => word === token || (/[a-z]/.test(token) && token.length >= 3 && word.startsWith(token)))
+    : haystack.some((word) => word.includes(token));
 
 const matchesSpecFilters = (specs, filters) =>
   filters.every((filter) => {
@@ -674,20 +592,12 @@ const sortProducts = (products, sortBy) => {
     case "bestSelling":
       return sorted.sort((a, b) => b.soldCount - a.soldCount);
     default:
-      // "relevance" has no signal of its own inside a filtered set — everything
-      // left already satisfies every constraint. Sales rank is the honest
-      // tie-breaker, and it keeps the order stable between identical questions.
+      // Mặc định sắp theo lượt bán.
       return sorted.sort((a, b) => b.soldCount - a.soldCount);
   }
 };
 
 /** Flattens a product row plus its specs into what the model and the client both read. */
-/**
- * @param {object} extras  Chỉ đường tra theo tên (so sánh) truyền vào — mô tả
- *   dài và đánh giá của khách. `searchProducts` để trống, và đó là chủ đích:
- *   nó trả về hàng chục sản phẩm, thêm hai trường đó vào là nhân token lên
- *   nhiều lần cho thứ không dùng tới ở đường tư vấn.
- */
 const shapeProduct = (product, specs, extras = {}) => ({
   id: product.id,
   name: product.name,

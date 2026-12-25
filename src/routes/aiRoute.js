@@ -9,9 +9,7 @@ const { validateAskAdvisor, validateLanguage } = require("../middlewares/aiValid
 const { validateIdParam } = require("../middlewares/adminValidation");
 const asyncHandler = require("../utils/asyncHandler");
 
-// Unlike every other route in this app, each call here spends money on a
-// third-party API. A loop in a client — or one impatient tester holding down
-// enter — is a real bill, so the advisor is the one endpoint that throttles.
+// Giới hạn 10 câu/phút vì mỗi câu là một lần gọi API tính tiền.
 const advisorLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 10,
@@ -20,9 +18,7 @@ const advisorLimiter = rateLimit({
   message: { code: 429, message: "Too many questions, please wait a moment" },
 });
 
-// Optional auth on purpose: a visitor should be able to ask what fits their
-// budget before creating an account. Signed in, the thread is theirs by user
-// id; as a guest, by the same session key the behaviour tracker issues.
+// Không bắt đăng nhập; khách vãng lai giữ hội thoại theo session key.
 router.post(
   "/ai/advisor",
   advisorLimiter,
@@ -32,8 +28,7 @@ router.post(
   asyncHandler(aiController.askAdvisor),
 );
 
-// So sánh sản phẩm. Cùng giới hạn với `/ai/advisor` vì cũng gọi model, và cùng
-// bộ middleware vì cùng cách xác định chủ sở hữu hội thoại.
+// So sánh sản phẩm, dùng chung giới hạn và middleware với `/ai/advisor`.
 router.post(
   "/ai/compare",
   advisorLimiter,
@@ -43,9 +38,7 @@ router.post(
   asyncHandler(aiController.askComparison),
 );
 
-// "Vì sao tôi được gợi ý sản phẩm này?" — về MỘT dòng recommendation_items, nên
-// không đi qua AiConversation. Vẫn dùng `advisorLimiter` vì lượt đầu tiên của
-// mỗi gợi ý là một lời gọi model thật; những lượt sau đọc bản đã lưu.
+// Giải thích một gợi ý sản phẩm, chỉ cho người đã đăng nhập.
 router.post(
   "/ai/recommendations/:itemId/explain",
   advisorLimiter,
@@ -56,10 +49,7 @@ router.post(
   asyncHandler(aiController.explainRecommendation),
 );
 
-// Quản lý lịch sử tư vấn. KHÔNG qua `advisorLimiter`: giới hạn đó tồn tại vì
-// mỗi câu hỏi tốn tiền gọi model, còn ba endpoint dưới đây chỉ đọc/ghi cơ sở dữ
-// liệu. Bắt trang lịch sử chia chung hạn mức 10 lượt/phút với việc hỏi sẽ khiến
-// chỉ chuyển qua lại vài cuộc hội thoại là bị chặn.
+// Lịch sử tư vấn chỉ đọc/ghi DB nên không qua `advisorLimiter`.
 router.get(
   "/ai/conversations",
   optionalAuth,

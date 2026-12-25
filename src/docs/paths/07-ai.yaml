@@ -76,6 +76,13 @@
               message: { type: string, example: So sánh iPhone 15 Pro Max với Galaxy S24 Ultra }
               conversationId: { type: string, format: uuid, nullable: true }
               language: { type: string, enum: [vi, en], default: vi }
+              productNames:
+                type: array
+                items: { type: string }
+                minItems: 2
+                maxItems: 4
+                nullable: true
+                description: Tên sản phẩm đã biết sẵn, như khi so sánh từ giỏ hàng. Backend tra trước nên bớt một lượt gọi model. Chỉ dùng khi mở hội thoại mới.
     responses:
       '200':
         description: Bài so sánh kèm thẻ sản phẩm

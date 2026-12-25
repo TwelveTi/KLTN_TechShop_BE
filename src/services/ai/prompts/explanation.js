@@ -1,27 +1,8 @@
 const { IDENTITY, buildLanguageRule } = require("./guardrails");
 
-// RECOMMENDATION_EXPLANATION — "vì sao tôi được gợi ý sản phẩm này?".
-//
-// Khác hẳn Advisor và Comparison ở một điểm quyết định toàn bộ thiết kế: ở đây
-// **không có gì để model chọn**. Sản phẩm đã được bộ gợi ý ở mục 6 chọn xong,
-// điểm từng thành phần đã tính xong và ghi vào `reasonMetadata`. Việc còn lại
-// chỉ là diễn đạt một bản ghi cố định thành câu tiếng Việt.
-//
-// Vì vậy nó KHÔNG dùng tool và KHÔNG đi qua `AiConversation` — service nạp dữ
-// liệu rồi đưa thẳng vào prompt. Nghe như vi phạm 7.0.1, nhưng thực ra là ràng
-// buộc chặt hơn: model không có quyền chọn sản phẩm nào cả, nên không có chỗ
-// nào để nó bịa ra một sản phẩm.
+// Giải thích vì sao gợi ý sản phẩm: không dùng tool, dữ liệu đưa thẳng vào prompt.
 
-/**
- * Không dùng `composeSystemInstruction` của `guardrails`.
- *
- * Khối GROUNDING ở đó nói về tool ("mọi thông tin phải đến từ kết quả tool"),
- * mà agent này không có tool nào — dán vào sẽ là một luật trỏ vào hư không, và
- * một luật vô nghĩa trong prompt làm loãng những luật còn lại. Khối SCOPE cũng
- * thừa: đây không phải chat, người dùng không gõ gì cả.
- *
- * Chỉ mượn IDENTITY để giọng văn thống nhất với hai agent kia.
- */
+// Chỉ mượn IDENTITY từ `guardrails` vì agent này không có tool.
 const SYSTEM = [
   IDENTITY,
   "",
@@ -53,12 +34,7 @@ const SIGNAL_LABELS = {
   popularity: "mức độ bán chạy chung",
 };
 
-/**
- * Dựng phần DỮ LIỆU.
- *
- * Chỉ đưa vào những gì có thật: trường rỗng bị bỏ hẳn thay vì ghi "không có".
- * Một dòng "hãng ưa thích: (trống)" là lời mời để model bịa ra một cái tên.
- */
+// Dựng phần dữ liệu, bỏ hẳn các trường rỗng.
 function buildUserPrompt({ product, dominant, signals }) {
   const lines = ["DỮ LIỆU", "", `Sản phẩm được gợi ý: ${product.name}`];
 

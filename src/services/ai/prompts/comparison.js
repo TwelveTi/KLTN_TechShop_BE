@@ -1,11 +1,7 @@
 const { composeSystemInstruction } = require("./guardrails");
 const { renderVocabulary } = require("./vocabulary");
 
-// PRODUCT_COMPARISON — "so sánh MacBook Air M2 với Dell XPS 15".
-//
-// Dùng chung `guardrails` với Advisor, nên ràng buộc grounding, phạm vi và cách
-// từ chối là một. Khác Advisor ở hai chỗ: tool tra theo TÊN thay vì theo ràng
-// buộc, và đầu ra là một bảng đối chiếu chứ không phải một lời khuyên mua.
+// PRODUCT_COMPARISON: so sánh các sản phẩm khách nêu tên, phần chung lấy từ `guardrails`.
 
 const ROLE = [
   "NHIỆM VỤ:",
@@ -17,6 +13,7 @@ const ROLE = [
 const RULES = [
   "CÁCH TRA CỨU:",
   "- Luôn gọi find_products_by_name TRƯỚC, với đúng những tên người dùng vừa nhắc.",
+  "  Nếu tin nhắn đã kèm kết quả find_products_by_name tra sẵn thì dùng luôn kết quả đó.",
   "- Nếu kết quả báo có tên nào không tra ra (trường notFound), nói thẳng là cửa hàng",
   "  không bán sản phẩm đó, rồi so sánh những cái còn lại. Không được im lặng bỏ qua.",
   "- Nếu chỉ tra ra một sản phẩm, nói rõ là không đủ để so sánh, rồi gọi",
@@ -58,30 +55,13 @@ const RULES = [
   "đầy đủ giá và ảnh trong phần trả lời.",
 ].join("\n");
 
-/**
- * Trần độ dài riêng, thay cho "tối đa 4-5 câu" của `guardrails`.
- *
- * Bốn phần ở trên không viết nổi trong 5 câu. Trước khi tách được độ dài ra
- * thành tham số, prompt so sánh vừa bị bảo ngắn vừa bị bảo viết đủ bốn phần —
- * và model chọn nhánh khác nhau giữa các lượt.
- */
+// Câu trả lời so sánh được dài hơn mức chung.
 const LENGTH_RULE = [
   "- Đây là câu trả lời SO SÁNH nên được dài hơn bình thường,",
   "  nhưng mỗi ý một dòng ngắn, không viết thành đoạn văn dài.",
 ].join("\n");
 
-/**
- * Comparison CÓ nhận vocabulary, dù người dùng đã nói thẳng tên sản phẩm.
- *
- * Bản đầu tôi bỏ nó đi để tiết kiệm ~1000 ký tự mỗi request, lập luận rằng tra
- * theo tên thì không cần biết danh mục. Chạy thật thì hỏng: khi chỉ tìm thấy
- * một sản phẩm, agent gọi `search_products` để tìm lựa chọn thay thế — và đoán
- * slug `smartphone-flagship` trong khi slug thật là `smartphone`, nhận về 0 kết
- * quả.
- *
- * Quy tắc rút ra: agent nào khai `search_products` thì phải nhận vocabulary.
- * Một tool không dùng đúng được tệ hơn hẳn vài trăm token tiết kiệm.
- */
+// Vẫn nhận vocabulary vì có thể gọi `search_products` để tìm máy thay thế.
 const buildSystemInstruction = (vocabulary, language) =>
   composeSystemInstruction({
     role: ROLE,
@@ -93,8 +73,7 @@ const buildSystemInstruction = (vocabulary, language) =>
 
 module.exports = {
   conversationType: "PRODUCT_COMPARISON",
-  // Có cả `search_products` cho câu hỏi tiếp theo kiểu "còn cái nào rẻ hơn
-  // không" — lúc đó người dùng không còn nêu tên nữa mà nêu ràng buộc.
+  // Có `search_products` cho câu hỏi tiếp theo kiểu "còn máy nào rẻ hơn".
   toolNames: ["find_products_by_name", "search_products"],
   buildSystemInstruction,
 };

@@ -1,11 +1,7 @@
 const { composeSystemInstruction } = require("./guardrails");
 const { renderVocabulary } = require("./vocabulary");
 
-// PRODUCT_ADVISOR — "tôi có 20 triệu, cần laptop lập trình Java".
-//
-// Only what is specific to advising lives here. Identity, grounding, scope and
-// tone come from `guardrails`, so Comparison and Explanation can be added later
-// as sibling files that reuse the same base and differ only in these lines.
+// PRODUCT_ADVISOR: tư vấn chọn sản phẩm theo nhu cầu, phần chung lấy từ `guardrails`.
 
 const ROLE = [
   "NHIỆM VỤ:",

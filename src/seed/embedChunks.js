@@ -1,5 +1,4 @@
-// Chunk & embed: đọc policies, product descriptions, reviews → tạo embeddings → lưu DB.
-// Chạy: node src/seed/embedChunks.js
+// Cắt và embed chính sách, mô tả, review rồi lưu DB. Chạy: node src/seed/embedChunks.js
 require("dotenv").config();
 
 const fs = require("fs");
@@ -18,9 +17,7 @@ function estimateTokens(text) {
   return Math.ceil(text.length / 4);
 }
 
-// Chunk phải có ít nhất một dòng nội dung dưới heading. Phần đứng trước `##` đầu
-// tiên của mỗi tệp thường chỉ còn đúng dòng tiêu đề: nó ăn điểm cosine cao vì
-// trùng chủ đề câu hỏi nhưng không mang thông tin nào cho mô hình.
+// Bỏ chunk chỉ có tiêu đề mà không có nội dung.
 function hasBody(text) {
   return text.split("\n").some((line) => {
     const trimmed = line.trim();
@@ -214,8 +211,7 @@ async function run() {
     process.exit(0);
   }
 
-  // `--resume`: không truncate, chỉ embed chunk chưa có trong bảng. Dùng khi lượt
-  // trước dừng giữa chừng vì hết hạn mức embedding của free tier.
+  // `--resume`: chỉ embed các chunk còn thiếu.
   let pending = allChunks;
   if (process.argv.includes("--resume")) {
     const keyOf = (c) => `${c.sourceType}|${c.sourceId || c.sourceName}|${c.chunkIndex}`;

@@ -8,15 +8,7 @@ const { computeContentSimilarity, priceOf } = require("../utils/similarity");
 const { foldDiacritics, tokenizeFolded } = require("../utils/textTokens");
 const logger = require("../utils/logger");
 
-/**
- * The recommendation engine.
- *
- * Five scoring components are computed independently, each normalised to [0, 1],
- * then combined by the weights below (README section 6). Keeping them separate
- * is what makes the evaluation chapter possible: each component can be run alone
- * and compared against the hybrid, and every recommendation can say which
- * component won — that reason is what the AI explanation feature reads.
- */
+
 const HYBRID_WEIGHTS = {
   userPreference: 0.35,
   searchHistory: 0.25,
@@ -25,33 +17,10 @@ const HYBRID_WEIGHTS = {
   popularity: 0.1,
 };
 
-/**
- * Bốn thành phần cá nhân hoá. `popularity` cố ý KHÔNG nằm ở đây.
- *
- * Đo được (README 6.4, hai catalogue độc lập): popularity đạt 9.2% precision@10
- * trong khi bốc ngẫu nhiên đạt 13.5%. Nó **tệ hơn ngẫu nhiên**, và hợp lý khi
- * nghĩ kỹ — sản phẩm phổ biến thì phổ biến với *mọi* người, nên khó nằm trong
- * tập quan tâm hẹp của một người cụ thể. Cho nó góp 10% vào mọi lượt là chủ động
- * pha nhiễu vào một danh sách đã có tín hiệu thật.
- *
- * Nó vẫn cần thiết, nhưng với vai trò khác: xem `resolveWeights` và phần lấp
- * chỗ trống ở `getForUser`.
- */
+
 const PERSONAL_KEYS = ["userPreference", "searchHistory", "purchaseHistory", "productSimilarity"];
 
-/**
- * Phần của phép ghép dành cho `popularity` KHI khách đã có tín hiệu cá nhân.
- *
- * `0` là hành vi `hybrid-v2`: popularity bị loại hẳn khỏi tổng, chỉ còn là phương
- * án dự phòng và phần lấp đuôi. Đặt `0.10` là quay về hành vi `v1`.
- *
- * Lộ ra để harness đo lường quét thử, giống `HYBRID_WEIGHTS` — xem
- * `measure.js --popsweep`. Bằng chứng cũ cho việc chọn `0` (README 6.4.1:
- * "popularity tệ hơn ngẫu nhiên") đã được chứng minh là **không hợp lệ**: lúc đó
- * `simulate` không cập nhật `soldCount`/`viewCount` nên popularity đang được chấm
- * trên số viết tay trong `products.data.js`. Nên con số này phải được chọn lại
- * bằng số, trên cả hai giao thức và cả hai seed.
- */
+
 const POPULARITY_BLEND = { weight: 0 };
 
 // Bumped whenever the formula changes, and stored on every result. Without it,
@@ -72,18 +41,6 @@ const RECENCY_WINDOW_DAYS = 90;
 const CACHE_MINUTES = 15;
 const DEFAULT_LIMIT = 12;
 
-/**
- * Những `strategy` mà một dòng đã lưu được phép dùng lại cho request sau.
- *
- * Chỉ hai giá trị này là kết quả của phép ghép đầy đủ. Một dòng sinh ra bởi
- * `?strategy=popularity` chứa danh sách của MỘT thành phần; trả nó cho một
- * request không ép strategy là nói sai về phép tính đã chạy, và `findFreshResult`
- * thì không lọc theo strategy nên phải chặn ở đây.
- *
- * Dòng cũ hơn thay đổi này không ghi `strategy` vào `context`, nên cũng rơi vào
- * nhánh này và bị tính lại — đúng, vì không có cách nào biết nó là `hybrid` hay
- * `popularity-fallback`.
- */
 const CACHEABLE_STRATEGIES = new Set(["hybrid", "popularity-fallback"]);
 
 // Behaviour types that mean "already dealt with this product" — recommending
@@ -91,11 +48,6 @@ const CACHEABLE_STRATEGIES = new Set(["hybrid", "popularity-fallback"]);
 const SATISFIED_TYPES = ["PURCHASE"];
 
 class RecommendationService {
-  // ── Normalisation helpers ─────────────────────────────────────────────────
-
-  // Scores are only comparable once they are on the same scale, so every
-  // component is divided by the best value seen in this run rather than by an
-  // absolute constant that would drift as the catalogue grows.
   normalise(scores) {
     const max = Math.max(...Object.values(scores), 0);
 

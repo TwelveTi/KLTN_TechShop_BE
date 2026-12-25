@@ -11,6 +11,7 @@ const {
   MAX_OUTPUT_TOKENS,
   THINKING_LEVEL,
   MAX_TOOL_TURNS,
+  CALL_TIMEOUT_MS,
   FALLBACK_BUDGET_MS,
   isConfigured,
   getClient,
@@ -21,26 +22,7 @@ const {
 const AppError = require("../utils/AppError");
 const logger = require("../utils/logger");
 
-// AI Product Advisor.
-//
-// The whole design follows one rule from BE README 7.0.1: the model never
-// answers a product question from what it knows. It extracts constraints, the
-// database answers them, and the model is only allowed to explain the rows it
-// was handed back.
-//
-// Two things enforce that, and they are worth naming because the prompt alone
-// would not:
-//
-//   1. The catalogue reaches the model exclusively as a tool result. There is
-//      no product data in the system instruction, so there is nothing to
-//      paraphrase from.
-//   2. The `products` array this service returns to the client is the tool's
-//      output, never a parse of the model's prose. If the model does invent a
-//      laptop, its name appears in the explanation but no card renders for it,
-//      and the mismatch is visible in `ai_recommended_products` instead of
-//      shipping to the shopper as a real listing.
-//
-// A prompt can be talked around. A response assembled from query rows cannot.
+// Trợ lý AI: model chỉ diễn giải dữ liệu tool trả về, thẻ sản phẩm luôn lấy từ DB.
 
 const SEARCH_PRODUCTS_TOOL = {
   name: "search_products",
@@ -90,14 +72,6 @@ const SEARCH_PRODUCTS_TOOL = {
   },
 };
 
-// How much prior conversation is replayed. Two ceilings rather than one: the
-// row cap bounds the query, the character cap bounds the bill. Twenty turns of
-// 1000-character questions would be roughly 7k tokens resent on every request,
-// growing for the length of the thread — a cost that compounds silently because
-// nothing about it looks wrong in a single response.
-//
-// Trimming keeps the NEWEST turns: in a shopping conversation the last exchange
-// carries the constraint being refined ("rẻ hơn chút nữa"), and the opening
 const FIND_BY_NAME_TOOL = {
   name: "find_products_by_name",
   description:
@@ -140,36 +114,42 @@ const SEARCH_KNOWLEDGE_BASE_TOOL = {
   },
 };
 
-/**
- * Tool khả dụng, tra theo tên.
- *
- * Mỗi agent tự khai dùng những tool nào (`toolNames`) thay vì service gắn cứng
- * một tool cho mọi agent. Advisor tìm theo ràng buộc và tra theo tên khi khách gọi
- * tên sản phẩm; Comparison phải tra theo tên trước rồi mới so được. Tách vậy nên thêm agent thứ ba là viết
- * thêm một file prompt, không phải sửa vòng lặp gọi model.
- */
+// Tool khả dụng, tra theo tên; mỗi agent tự khai dùng tool nào.
 const TOOLS = {
   [SEARCH_PRODUCTS_TOOL.name]: SEARCH_PRODUCTS_TOOL,
   [FIND_BY_NAME_TOOL.name]: FIND_BY_NAME_TOOL,
   [SEARCH_KNOWLEDGE_BASE_TOOL.name]: SEARCH_KNOWLEDGE_BASE_TOOL,
 };
 
-// question is the part the model can most afford to forget.
+// Phát lại tối đa 20 tin nhắn / 6000 ký tự gần nhất của hội thoại.
 const HISTORY_MAX_MESSAGES = 20;
 const HISTORY_MAX_CHARS = 6000;
 
-// Trần cho mô tả dài đưa vào lời gọi so sánh. Mô tả sản phẩm là văn marketing:
-// vài trăm chữ đầu mang gần hết thông tin, phần còn lại là điệp khúc bảo hành và
-// chính sách đổi trả — thứ giống hệt nhau ở mọi sản phẩm nên không phân biệt
-// được máy nào với máy nào.
+// Trần độ dài mô tả đưa vào khi so sánh.
 const DESCRIPTION_MAX_CHARS = 900;
 
-// Cửa sổ hành vi dùng làm bằng chứng cho lời giải thích. Ngắn hơn hẳn 90 ngày
-// của bộ gợi ý: "bạn từng xem cái này ba tháng trước" không thuyết phục ai.
+// Chỉ lấy hành vi 30 ngày gần đây làm bằng chứng cho lời giải thích.
 const EXPLANATION_WINDOW_DAYS = 30;
 
 // Cache lời giải thích theo ngôn ngữ trong `reasonMetadata`. `explanation` giữ cho tiếng Việt như bản cũ.
 const EXPLANATION_FIELDS = { vi: "explanation", en: "explanationEn" };
+
+// Còn ít hơn mức này thì không gọi thêm lượt mới.
+const MIN_CALL_MS = 5000;
+
+/** Timeout cho một lượt gọi model, không vượt phần thời gian còn lại của câu hỏi. */
+const callHttpOptions = (deadline) => {
+  if (!deadline) return {};
+
+  const remaining = deadline - Date.now();
+  if (remaining < MIN_CALL_MS) {
+    const error = new Error("Gemini time budget spent");
+    error.name = "AbortError";
+    throw error;
+  }
+
+  return { httpOptions: { timeout: Math.min(CALL_TIMEOUT_MS, remaining) } };
+};
 
 const NO_ANSWER = {
   vi: "Xin lỗi, hiện tại tôi chưa trả lời được câu hỏi này.",
@@ -194,9 +174,7 @@ const formatVnd = (amount) => {
   return `${Math.round(value).toLocaleString("vi-VN")}đ`;
 };
 
-// The vocabulary changes only when an admin edits the catalogue taxonomy, but it
-// is sent on every request. Caching it keeps a chat turn to one round trip
-// instead of a query the answer never depends on.
+// Cache danh mục và thông số 5 phút vì ít khi đổi.
 const VOCABULARY_TTL_MS = 5 * 60 * 1000;
 let vocabularyCache = { value: null, expiresAt: 0 };
 
@@ -214,35 +192,29 @@ const loadVocabulary = async () => {
 };
 
 class AiService {
-  /**
-   * One advisor turn.
-   *
-   * Returns the assistant's explanation plus the products the database actually
-   * returned, so the client renders cards from query rows and only the prose
-   * comes from the model.
-   */
+  // Một lượt hỏi đáp: câu trả lời của model kèm sản phẩm lấy từ DB.
   async ask({
     userId = null,
     sessionId = null,
     conversationId = null,
     message,
     conversationType = "PRODUCT_ADVISOR",
+    productNames = null,
     language = DEFAULT_LANGUAGE,
   }) {
     if (!isConfigured()) {
       throw new AppError("AI advisor is not configured on this server", 503);
     }
 
-    const conversation = await this.resolveConversation({
-      userId,
-      sessionId,
-      conversationId,
-      message,
-      conversationType,
-    });
-    const history = trimHistory(
-      await aiRepository.findMessages(conversation.id, { limit: HISTORY_MAX_MESSAGES }),
-    );
+    const receivedAt = new Date();
+
+    // Chỉ ghi hội thoại và câu hỏi sau khi model trả lời xong, để lượt lỗi không để lại rác.
+    const existing = conversationId
+      ? await this.resolveConversation({ userId, sessionId, conversationId })
+      : null;
+    const history = existing
+      ? trimHistory(await aiRepository.findMessages(existing.id, { limit: HISTORY_MAX_MESSAGES }))
+      : [];
 
     const contents = history.map((row) => ({
       role: row.role === "ASSISTANT" ? "model" : "user",
@@ -250,27 +222,44 @@ class AiService {
     }));
     contents.push({ role: "user", parts: [{ text: message }] });
 
+    // So sánh từ giỏ hàng đã biết tên sản phẩm: tra DB trước để bớt một lượt gọi Gemini.
+    const prefetched =
+      productNames && !existing && conversationType === "PRODUCT_COMPARISON"
+        ? await this.runTool({ name: FIND_BY_NAME_TOOL.name, args: { names: productNames } })
+        : null;
+
+    const { answer, products, ragSources, toolCalls, toolRecords, usage, model } = await this.runWithFallback(
+      // Mỗi lần thử model dùng bản sao `contents` riêng.
+      (model, deadline) =>
+        this.runToolLoop({
+          contents: [...contents],
+          conversationType: existing?.conversationType || conversationType,
+          model,
+          language,
+          deadline,
+          prefetched: prefetched?.payload?.error ? null : prefetched,
+        }),
+    );
+
+    const conversation =
+      existing ||
+      (await aiRepository.createConversation({
+        userId,
+        sessionId,
+        conversationType,
+        // Câu hỏi đầu làm tiêu đề hội thoại.
+        title: message.slice(0, 120),
+      }));
+
     const userMessage = await aiRepository.createMessage({
       conversationId: conversation.id,
       role: "USER",
       content: message,
+      // Lấy giờ lúc hỏi để câu hỏi luôn đứng trước câu trả lời.
+      createdAt: receivedAt,
     });
 
-    const { answer, products, ragSources, toolCalls, toolRecords, usage, model } = await this.runWithFallback(
-      // Bản sao `contents` cho MỖI lần thử: vòng lặp đẩy thêm vào mảng này (lượt
-      // của model, kết quả tool, câu nhắc trả lời). Dùng chung một mảng thì lần
-      // thử trên model dự phòng bắt đầu từ đống rác của lần trước.
-      (model) =>
-        this.runToolLoop({
-          contents: [...contents],
-          conversationType: conversation.conversationType,
-          model,
-          language,
-        }),
-    );
-
-    // Lưu lượng tool ghi TRƯỚC câu trả lời để thứ tự thời gian trong hội thoại
-    // phản ánh đúng thứ tự đã xảy ra: hỏi → tra cứu → trả lời.
+    // Ghi lượt tool trước câu trả lời để đúng thứ tự hỏi → tra → trả lời.
     for (const record of toolRecords) {
       await aiRepository.createMessage({ conversationId: conversation.id, ...record });
     }
@@ -279,18 +268,15 @@ class AiService {
       conversationId: conversation.id,
       role: "ASSISTANT",
       content: answer,
-      // The product ids are stored beside the text so a later evaluation can ask
-      // what the answer was built from without re-parsing Vietnamese prose.
+      // Lưu id sản phẩm cạnh câu trả lời để đánh giá sau này.
       structuredData: { productIds: products.map((product) => product.id), toolCalls, language },
-      // Model THỰC SỰ đã trả lời, không phải model được cấu hình. Có fallback
-      // rồi mà vẫn ghi hằng số là nói dối về chính phép chạy — và đây là cột
-      // chương Đánh giá đọc để biết số đo thuộc về model nào.
+      // Ghi model thực sự đã trả lời, không phải model cấu hình.
       modelName: model,
       promptTokens: usage.promptTokens,
       completionTokens: usage.completionTokens,
     });
 
-    // Thẻ sản phẩm dưới câu trả lời chỉ gồm những món câu trả lời thật sự nhắc tới; bản đủ vẫn nằm ở structuredData.
+    // Chỉ hiện thẻ của sản phẩm mà câu trả lời có nhắc tới.
     const shownProducts = pickMentionedProducts(answer, products);
 
     await aiRepository.linkRecommendedProducts(assistantMessage.id, shownProducts);
@@ -317,33 +303,23 @@ class AiService {
     };
   }
 
-  /**
-   * Chạy vòng tool trên model chính, rơi sang model dự phòng khi cần.
-   *
-   * Chạy lại NGUYÊN vòng chứ không đổi model giữa chừng. Lý do: một câu hỏi tốn
-   * nhiều lượt `generateContent`, và `contents` tích luỹ function call cùng
-   * `thoughtSignature` do model cũ sinh ra. Đưa đống đó cho một model khác là
-   * trông chờ vào thứ không có gì bảo đảm. Chạy lại tốn thêm vài giây, đổi lại
-   * mỗi câu trả lời được sinh trọn vẹn bởi đúng một model — cũng là điều kiện để
-   * `modelName` ghi xuống có nghĩa.
-   *
-   * Chạy lại an toàn vì vòng lặp KHÔNG còn ghi gì xuống DB; `runTool` chỉ trả
-   * bản ghi về cho `ask()` ghi một lượt sau cùng.
-   */
+  // Chạy vòng tool trên model chính, lỗi thì chạy lại nguyên vòng trên model dự phòng.
   async runWithFallback(run) {
     const chain = resolveModelChain();
     const startedAt = Date.now();
+    // Hạn chung cho mọi lượt gọi của mọi model.
+    const deadline = startedAt + FALLBACK_BUDGET_MS;
     let lastError = null;
 
     for (const model of chain) {
-      // Đã chờ quá lâu thì dừng: thử thêm model nữa sẽ vượt mốc chờ của giao diện.
-      if (lastError && Date.now() - startedAt > FALLBACK_BUDGET_MS) {
+      // Hết giờ thì dừng, không thử thêm model.
+      if (lastError && deadline - Date.now() < MIN_CALL_MS) {
         logger.warn("Gemini fallback budget spent, giving up", { elapsedMs: Date.now() - startedAt });
         break;
       }
 
       try {
-        return await run(model);
+        return await run(model, deadline);
       } catch (error) {
         const { kind, tryNextModel } = classifyError(error);
         lastError = error;
@@ -362,19 +338,7 @@ class AiService {
     throw toAppError(lastError) || lastError;
   }
 
-  /**
-   * "Vì sao tôi được gợi ý sản phẩm này?"
-   *
-   * Không đi qua `AiConversation`: đây là câu hỏi về một `recommendationItem`
-   * cụ thể, không phải một cuộc trò chuyện — và `conversationType` cũng không có
-   * giá trị nào cho nó.
-   *
-   * **Kết quả được lưu lại.** Đây không phải tối ưu sớm mà là điều kiện để tính
-   * năng dùng được: một rail 12 sản phẩm mà mỗi cái một lời gọi model thì riêng
-   * việc mở trang chủ đã ăn hết hạn mức 20 request/ngày của free tier. Lưu vào
-   * `reasonMetadata.explanation` — cột JSON có sẵn, không cần migration, và lời
-   * giải thích nằm ngay cạnh chính dòng dữ liệu nó giải thích.
-   */
+  // "Vì sao tôi được gợi ý sản phẩm này?", có lưu lại để không gọi model lần hai.
   async explainRecommendation({ userId, itemId, language = DEFAULT_LANGUAGE }) {
     if (!isConfigured()) {
       throw new AppError("AI advisor is not configured on this server", 503);
@@ -409,9 +373,10 @@ class AiService {
       price: formatVnd(card.salePrice ?? card.basePrice),
     };
 
-    const { text, model } = await this.runWithFallback((candidate) =>
+    const { text, model } = await this.runWithFallback((candidate, deadline) =>
       this.generateText({
         model: candidate,
+        deadline,
         system: explanationPrompt.buildSystem(language),
         prompt: explanationPrompt.buildUserPrompt({
           product,
@@ -430,13 +395,7 @@ class AiService {
     return { itemId: item.id, explanation, cached: false, model, language };
   }
 
-  /**
-   * Bằng chứng đưa vào lời giải thích.
-   *
-   * Chỉ lấy tín hiệu của CHÍNH khách này. Khách vãng lai không có `userId` nên
-   * không có hồ sơ lẫn lịch sử tìm kiếm — lúc đó lời giải thích rút về "sản phẩm
-   * đang bán chạy", và đó là câu trả lời thật thà chứ không phải một chỗ thiếu.
-   */
+  // Tín hiệu cá nhân của khách dùng làm bằng chứng cho lời giải thích.
   async collectExplanationSignals({ userId, item }) {
     if (!userId) {
       return {};
@@ -466,9 +425,7 @@ class AiService {
         profile?.minPrice && profile?.maxPrice
           ? `${formatVnd(profile.minPrice)} – ${formatVnd(profile.maxPrice)}`
           : null,
-      // Chỉ sản phẩm CÙNG DANH MỤC với sản phẩm đang giải thích. Liệt kê mọi thứ
-      // khách từng xem thì model sẽ vin vào một cái tai nghe để giải thích vì sao
-      // gợi ý laptop.
+      // Chỉ lấy sản phẩm đã xem cùng danh mục với sản phẩm được gợi ý.
       viewedInSameCategory: [...viewedCards.values()]
         .filter((row) => row.category?.id && row.category.id === target?.category?.id)
         .map((row) => row.name)
@@ -477,7 +434,7 @@ class AiService {
   }
 
   /** Một lượt gọi model không tool, dùng cho sinh văn bản một-lượt. */
-  async generateText({ model, system, prompt }) {
+  async generateText({ model, system, prompt, deadline = null }) {
     const client = getClient();
 
     try {
@@ -489,6 +446,7 @@ class AiService {
           temperature: TEMPERATURE,
           maxOutputTokens: MAX_OUTPUT_TOKENS,
           thinkingConfig: { thinkingLevel: THINKING_LEVEL },
+          ...callHttpOptions(deadline),
         },
       });
 
@@ -501,8 +459,7 @@ class AiService {
 
   /** Hội thoại của người gọi, cho trang quản lý lịch sử tư vấn. */
   async listConversations({ userId = null, sessionId = null }) {
-    // Khách vãng lai chưa có session key thì không có gì để liệt kê — và truy
-    // vấn với `sessionId = null` sẽ khớp mọi hội thoại mồ côi của người khác.
+    // Khách chưa có session key thì không có hội thoại nào.
     if (!userId && !sessionId) {
       return { items: [] };
     }
@@ -531,8 +488,7 @@ class AiService {
         content: message.content,
         createdAt: message.createdAt,
         products: productsByMessage[message.id] || [],
-        // Lưu lượng tool đã ghi lúc trả lời — nhờ vậy mở lại hội thoại cũ vẫn
-        // xem được AI đã tra những gì, không chỉ xem được ngay lúc vừa hỏi.
+        // Trả kèm các tool đã gọi để xem lại hội thoại cũ.
         toolCalls: message.structuredData?.toolCalls || [],
       })),
     };
@@ -545,12 +501,7 @@ class AiService {
     return { conversationId };
   }
 
-  /**
-   * Chủ sở hữu hội thoại, hoặc 404.
-   *
-   * Trả 404 chứ không 403 cho hội thoại của người khác: 403 xác nhận rằng id đó
-   * CÓ TỒN TẠI, tức là biến endpoint thành công cụ dò id hợp lệ.
-   */
+  // Trả về hội thoại nếu đúng chủ, không thì 404.
   async assertOwnership({ userId, sessionId, conversationId }) {
     const conversation = await aiRepository.findConversation(conversationId);
 
@@ -568,54 +519,25 @@ class AiService {
     return conversation;
   }
 
-  /**
-   * Continues an existing thread or opens a new one.
-   *
-   * The ownership check is the point: conversation ids are UUIDs in a request
-   * body, so without it anyone holding an id could read a stranger's chat. A
-   * signed-in shopper owns their conversations by `userId`; a guest owns theirs
-   * by the session key the behaviour tracker already issues.
-   */
-  async resolveConversation({ userId, sessionId, conversationId, message, conversationType }) {
-    if (conversationId) {
-      const existing = await this.assertOwnership({ userId, sessionId, conversationId });
+  // Kiểm quyền và trạng thái của hội thoại đang tiếp tục.
+  async resolveConversation({ userId, sessionId, conversationId }) {
+    const existing = await this.assertOwnership({ userId, sessionId, conversationId });
 
-      if (existing.status === "CLOSED") {
-        throw new AppError("Conversation is closed", 409);
-      }
-
-      // Kiểu hội thoại do lượt ĐẦU TIÊN quyết định và không đổi được. Cho phép
-      // đổi giữa chừng nghĩa là nửa đầu chạy bằng prompt Advisor còn nửa sau
-      // bằng prompt Comparison, trong khi lịch sử vẫn được nạp nguyên vẹn — model
-      // nhận một cuộc hội thoại mà luật chơi đổi giữa chừng.
-      return existing;
+    if (existing.status === "CLOSED") {
+      throw new AppError("Conversation is closed", 409);
     }
 
-    return aiRepository.createConversation({
-      userId,
-      sessionId,
-      conversationType,
-      // First question doubles as the thread title — enough to tell threads
-      // apart in an admin list without a second model call to summarise them.
-      title: message.slice(0, 120),
-    });
+    // Kiểu hội thoại cố định theo lượt đầu tiên.
+    return existing;
   }
 
-  /**
-   * Drives the model until it stops asking for data.
-   *
-   * The loop is bounded twice over. `MAX_TOOL_TURNS` caps the round trips, and
-   * when that cap is reached the final call goes out with no tools at all, so
-   * the shopper always gets prose instead of a turn that silently ends on an
-   * unanswered tool call.
-   */
-  async runToolLoop({ contents, conversationType, model, language = DEFAULT_LANGUAGE }) {
+  // Gọi model tới khi nó thôi gọi tool, tối đa `MAX_TOOL_TURNS` vòng.
+  async runToolLoop({ contents, conversationType, model, language = DEFAULT_LANGUAGE, deadline = null, prefetched = null }) {
     const client = getClient();
     const agent = getAgent(conversationType);
     const systemInstruction = agent.buildSystemInstruction(await loadVocabulary(), language);
 
-    // Agent nào chỉ thấy tool của agent đó. Comparison không nên vô tình dùng
-    // được một tool chỉ Advisor mới có ngữ cảnh để dùng đúng.
+    // Mỗi agent chỉ thấy tool của mình.
     const functionDeclarations = agent.toolNames.map((name) => TOOLS[name]);
 
     const baseConfig = {
@@ -628,20 +550,34 @@ class AiService {
     let products = [];
     let ragSources = [];
     const toolCalls = [];
-    // Bản ghi TOOL chờ ghi xuống DB. Gom ở đây chứ không ghi ngay, vì vòng lặp
-    // này có thể bị chạy lại nguyên vẹn trên model dự phòng.
+    // Bản ghi TOOL chờ ghi DB sau khi có câu trả lời.
     const toolRecords = [];
     const usage = { promptTokens: 0, completionTokens: 0 };
     let turn = 0;
+    // Tra sẵn đủ mọi sản phẩm thì lượt đầu trả lời luôn, không cho gọi tool.
+    let answerNow = false;
+
+    if (prefetched) {
+      products = [...prefetched.products];
+      toolCalls.push({ name: FIND_BY_NAME_TOOL.name, args: prefetched.record.structuredData.args, resultCount: prefetched.payload.count });
+      toolRecords.push(prefetched.record);
+      answerNow = !prefetched.payload.notFound && prefetched.payload.count >= 2;
+
+      // Thay phần tử cuối chứ không sửa tại chỗ vì object này dùng chung giữa các model.
+      const question = contents[contents.length - 1];
+      contents[contents.length - 1] = {
+        ...question,
+        parts: [
+          ...question.parts,
+          { text: `Kết quả find_products_by_name đã tra sẵn cho câu hỏi này, không cần gọi lại:\n${JSON.stringify(prefetched.payload)}` },
+        ],
+      };
+    }
 
     while (true) {
       const toolsExhausted = turn >= MAX_TOOL_TURNS;
 
-      // Dropping `tools` is not enough to stop the model calling one: it has a
-      // transcript full of tool calls to imitate, and it will emit another,
-      // leaving `response.text` empty and the shopper with a canned apology.
-      // `mode: NONE` closes that door, and the nudge tells it the search phase
-      // is over so it answers from what it already has.
+      // Hết lượt tool thì cấm gọi tool và nhắc model trả lời ngay.
       if (toolsExhausted) {
         contents.push({
           role: "user",
@@ -656,33 +592,29 @@ class AiService {
       let response;
 
       try {
+        const callConfig = { ...baseConfig, ...callHttpOptions(deadline) };
         response = await client.models.generateContent({
           model,
           contents,
-          config: toolsExhausted
-            ? { ...baseConfig, toolConfig: { functionCallingConfig: { mode: "NONE" } } }
-            : { ...baseConfig, tools: [{ functionDeclarations }] },
+          config: toolsExhausted || answerNow
+            ? { ...callConfig, toolConfig: { functionCallingConfig: { mode: "NONE" } } }
+            : { ...callConfig, tools: [{ functionDeclarations }] },
         });
       } catch (error) {
-        // Ném NGUYÊN lỗi của SDK: `ask()` mới là nơi quyết định thử model khác
-        // hay dừng, và nó cần chuỗi lỗi gốc để phân loại. Dịch sang AppError ở
-        // đây là làm mất thông tin đó ngay trước chỗ cần dùng.
+        // Ném nguyên lỗi SDK để `runWithFallback` phân loại.
         logger.error("Gemini call failed", { model, error: logger.serializeError(error) });
         throw error;
       }
 
       usage.promptTokens += response.usageMetadata?.promptTokenCount || 0;
-      // Thinking tokens are reported separately but billed as output, and on
-      // Gemini 3 they routinely outnumber the visible answer. Counting only
-      // `candidatesTokenCount` would put a number in the database that looks
-      // like a cost and is not one.
+      // Token suy nghĩ cũng tính tiền như output.
       usage.completionTokens +=
         (response.usageMetadata?.candidatesTokenCount || 0) +
         (response.usageMetadata?.thoughtsTokenCount || 0);
 
       const calls = response.functionCalls || [];
 
-      if (calls.length === 0 || toolsExhausted) {
+      if (calls.length === 0 || toolsExhausted || answerNow) {
         return {
           answer: response.text || NO_ANSWER[language],
           products,
@@ -694,9 +626,7 @@ class AiService {
         };
       }
 
-      // The model's own turn is echoed back verbatim rather than rebuilt from
-      // `functionCalls`, because the candidate content carries fields (thought
-      // signatures among them) that the next request must see unchanged.
+      // Gửi lại nguyên lượt của model để giữ thought signature.
       const modelTurn = response.candidates?.[0]?.content;
       contents.push(modelTurn || { role: "model", parts: calls.map((call) => ({ functionCall: call })) });
 
@@ -704,8 +634,7 @@ class AiService {
 
       for (const call of calls) {
         const result = await this.runTool(call);
-        // Gom sản phẩm của mọi lượt tìm, bỏ trùng: câu trả lời có thể giới thiệu món tìm được ở lượt trước.
-        // Bước lọc theo tên được nhắc trong câu trả lời ở `ask()` sẽ loại những món không dùng tới.
+        // Gom sản phẩm của mọi lượt tìm, bỏ trùng.
         const known = new Set(products.map((product) => product.id));
         products = [...products, ...result.products.filter((product) => !known.has(product.id))];
         if (result.ragSources?.length > 0) ragSources = result.ragSources;
@@ -730,16 +659,7 @@ class AiService {
     }
   }
 
-  /**
-   * Executes one tool call and RETURNS what should be persisted for it.
-   *
-   * Ghi vào cơ sở dữ liệu ở đây thì vòng lặp không chạy lại được: fallback sang
-   * model khác chạy lại cả vòng, và mỗi lần chạy lại sẽ nhân đôi dòng `TOOL`.
-   * Nên nó chỉ trả dữ liệu về, `ask()` ghi một lượt sau khi đã có câu trả lời.
-   *
-   * Đổi vậy còn sửa một lỗi âm thầm đang có: câu hỏi hỏng giữa chừng trước đây
-   * để lại tin nhắn `TOOL` mồ côi trong một hội thoại không có lượt trả lời nào.
-   */
+  // Chạy một tool và trả về bản ghi cần lưu, không ghi DB ở đây.
   async runTool(call) {
     if (!TOOLS[call.name]) {
       return {
@@ -782,8 +702,7 @@ class AiService {
       payload = { error: "Product lookup failed", products: [], count: 0 };
     }
 
-    // Tìm không kèm điều kiện nào là model đang dò xem cửa hàng bán gì, không phải đang gợi ý:
-    // vẫn cho model đọc, nhưng không gắn thành thẻ sản phẩm dưới câu trả lời.
+    // Tìm không kèm điều kiện thì cho model đọc nhưng không hiện thành thẻ sản phẩm.
     const unconstrained =
       !byName &&
       !args.categorySlug &&
@@ -852,12 +771,7 @@ class AiService {
 
 // ── Context budget ──────────────────────────────────────────────────────────
 
-/**
- * Drops the oldest turns until the replayed history fits its character budget.
- *
- * Walking from the newest backwards is what makes the cut safe: the turn a
- * follow-up question depends on is always the last one, never the first.
- */
+// Bỏ các lượt cũ nhất tới khi lịch sử vừa ngân sách ký tự.
 const trimHistory = (messages) => {
   const kept = [];
   let budget = HISTORY_MAX_CHARS;
@@ -876,30 +790,7 @@ const trimHistory = (messages) => {
   return kept;
 };
 
-/**
- * What the model is shown for each product — deliberately less than the client
- * gets back.
- *
- * Two reasons to keep these views apart. Tokens: ids, slugs and image URLs are
- * pure cost, and with twelve products they are a meaningful share of the
- * request. Behaviour: a model that never sees a URL cannot paste one into an
- * answer, and the storefront builds its links from the database rows anyway.
- *
- * `shortDescription` is truncated because it is marketing copy written for a
- * product page, not for a model deciding whether something fits a budget.
- */
-/**
- * Hàng DB → thứ model được nhìn thấy.
- *
- * `verbose` chỉ bật ở đường SO SÁNH (`find_products_by_name`, tối đa 4 sản
- * phẩm). Nó thêm mô tả dài và vài đánh giá của khách — nguyên liệu để viết ưu
- * và nhược điểm.
- *
- * Đường tư vấn (`search_products`) KHÔNG bật, và đó là chủ đích: nó trả về hàng
- * chục sản phẩm, mà nhân mỗi sản phẩm thêm ~600 token mô tả cộng review là đủ
- * đẩy một câu hỏi bình thường vượt ngân sách context — để đổi lấy thứ mà một
- * danh sách gợi ý không dùng đến.
- */
+// Dữ liệu sản phẩm đưa cho model; `verbose` thêm mô tả và review khi so sánh.
 const toModelView = (product, { verbose = false } = {}) => ({
   name: product.name,
   brand: product.brand?.name || null,
@@ -911,14 +802,15 @@ const toModelView = (product, { verbose = false } = {}) => ({
   reviewCount: product.reviewCount,
   summary: product.shortDescription ? product.shortDescription.slice(0, 160) : null,
   specs: Object.entries(product.specs).reduce((acc, [key, spec]) => {
-    acc[key] = spec.unit ? `${spec.value} (${spec.unit})` : spec.value;
+    // Chỉ ghép đơn vị khi giá trị là số trơn.
+    const bareNumber = /^\s*[\d.,]+\s*$/.test(String(spec.value));
+    acc[key] = spec.unit && bareNumber ? `${spec.value} (${spec.unit})` : spec.value;
     return acc;
   }, {}),
   ...(verbose
     ? {
         description: product.description ? product.description.slice(0, DESCRIPTION_MAX_CHARS) : null,
-        // Đặt tên trường nói rõ đây là lời NGƯỜI DÙNG viết, không phải dữ liệu
-        // của cửa hàng. Prompt dựa vào tên này để phân biệt hai loại.
+        // Đánh dấu rõ đây là lời khách viết, không phải thông tin cửa hàng.
         customerReviews: product.reviews || [],
       }
     : {}),
@@ -926,26 +818,7 @@ const toModelView = (product, { verbose = false } = {}) => ({
 
 // ── Lỗi từ nhà cung cấp ─────────────────────────────────────────────────────
 
-/**
- * Dịch lỗi của SDK Gemini thành lỗi của API này.
- *
- * Không dịch thì mọi thứ rơi vào `errorHandler` như một 500 vô danh, và người
- * dùng đọc được "máy chủ đang bận" trong khi sự thật là hết hạn mức miễn phí
- * trong ngày — một thứ thử lại bao nhiêu lần cũng vô ích. Đây là lỗi ĐÃ XẢY RA
- * lúc chạy thử, không phải phòng xa.
- *
- * SDK ném lỗi với `message` là nguyên văn JSON của Google, nên mã lỗi được đọc
- * từ đó thay vì từ một trường có sẵn.
- */
-/**
- * Câu chữ cho người dùng, theo phân loại lỗi của nhà cung cấp.
- *
- * Việc NHẬN DẠNG lỗi nằm ở `geminiConfig.classifyError` — đó là kiến thức về
- * Gemini, và cũng chính là thứ quyết định có thử model dự phòng hay không. Ở đây
- * chỉ dịch phân loại thành câu chữ và mã HTTP, nên hai nơi không thể lệch nhau
- * khi Google đổi định dạng lỗi.
- */
-// Viết tiếng Anh như mọi lỗi khác của API; FE dịch sang tiếng Việt qua vi.js theo ngôn ngữ đang chọn.
+// Câu báo lỗi (tiếng Anh, FE tự dịch) và mã HTTP theo loại lỗi Gemini.
 const ERROR_MESSAGES = {
   quotaDaily: [
     "The advisor has used up today's free questions. Please come back tomorrow.",
@@ -957,19 +830,11 @@ const ERROR_MESSAGES = {
   ],
   modelMissing: ["The advisor is not configured correctly on this server", 503],
   auth: ["The advisor is not configured correctly on this server", 503],
-  // Chỉ tới được đây khi MỌI model dự phòng đều quá tải cùng lúc — hiếm, và
-  // khác hẳn "chưa cấu hình": lần này thử lại thật sự có ích.
+  // Mọi model dự phòng đều quá tải cùng lúc.
   overloaded: ["The advisor is overloaded. Please try again in a moment.", 503],
 };
 
-/**
- * Lỗi của nhà cung cấp → lỗi của API này.
- *
- * Không dịch thì mọi thứ rơi vào `errorHandler` như một 500 vô danh, và người
- * dùng đọc được "máy chủ đang bận" trong khi sự thật là hết hạn mức miễn phí
- * trong ngày — một thứ thử lại bao nhiêu lần cũng vô ích. Trả `null` cho lỗi lạ
- * để nơi gọi ném nguyên bản gốc thay vì che nó bằng một thông điệp đoán mò.
- */
+// Lỗi Gemini → AppError; lỗi lạ trả null để ném nguyên bản gốc.
 const toAppError = (error) => {
   const mapped = ERROR_MESSAGES[classifyError(error).kind];
 
@@ -978,14 +843,7 @@ const toAppError = (error) => {
 
 // ── Argument hygiene ────────────────────────────────────────────────────────
 
-/**
- * The model's arguments are input, not instructions.
- *
- * Two failures are worth the guard. It routinely sends prices in millions
- * ("20" for 20 triệu) because that is how the question was phrased, and it will
- * ask for a limit of 50 when the prompt says 12. Both are cheap to correct here
- * and expensive to notice in an answer.
- */
+// Chuẩn hoá tham số model gửi, như giá ghi theo triệu hay limit quá lớn.
 /** Tên sản phẩm model gửi lên: lọc rác, cắt trần, bỏ trùng. */
 const normaliseNameArgs = (args) => {
   const names = Array.isArray(args.names) ? args.names : [];
@@ -998,8 +856,7 @@ const normaliseNameArgs = (args) => {
           .map((name) => name.trim())
           .filter((name) => name.length > 1),
       ),
-      // Bốn là trần: một bảng so sánh năm cột trên điện thoại thì không đọc nổi,
-      // và mỗi cột thêm vào là thêm thông số vào context.
+      // So sánh tối đa 4 sản phẩm.
     ].slice(0, 4),
   };
 };
@@ -1037,11 +894,7 @@ const nameWords = (text) =>
     .split(/[^a-z0-9]+/)
     .filter((word) => word.length > 1);
 
-/**
- * Sản phẩm mà câu trả lời có nhắc tới: phần tên trước ngoặc, bỏ từ chỉ loại hàng, khớp ít nhất 3/4.
- * Model hay gọi tool tìm rộng rồi chỉ chọn vài món, hoặc tìm rồi trả lời "shop không bán";
- * hiện cả danh sách tìm được thì người xem thấy thẻ sản phẩm không liên quan tới câu trả lời.
- */
+// Chỉ giữ sản phẩm mà câu trả lời có nhắc tên.
 const pickMentionedProducts = (answer, products) => {
   const said = new Set(nameWords(answer));
   return products.filter((product) => {
@@ -1057,8 +910,7 @@ const normaliseSearchArgs = (args) => {
     return Number.isFinite(value) ? value : null;
   };
 
-  // Anything under a million as a VND price is a unit mistake, not a real
-  // budget — the cheapest thing this shop sells is well above it.
+  // Giá dưới một triệu là model ghi theo đơn vị triệu.
   const toVnd = (raw) => {
     const value = toNumber(raw);
     if (value === null) {

@@ -2,9 +2,7 @@ const aiService = require("../services/aiService");
 const APIResponse = require("../utils/ApiResponse");
 
 class AiController {
-  // Auth is optional: a visitor should be able to ask what laptop fits their
-  // budget before deciding to make an account. A guest's thread is held by the
-  // session key instead of a user id.
+  // Không bắt đăng nhập; khách vãng lai giữ hội thoại theo session key.
   async askAdvisor(req, res) {
     const result = await aiService.ask({
       userId: req.user?.id || null,
@@ -17,9 +15,7 @@ class AiController {
     return APIResponse.success(res, "Advisor answered successfully", result);
   }
 
-  // Cùng đường chạy với `askAdvisor`, chỉ khác `conversationType` — và chính
-  // `conversationType` chọn prompt cùng bộ tool ở registry. Endpoint riêng thay
-  // vì một cờ trong body vì hai bên là hai tính năng khác nhau với người dùng.
+  // Giống `askAdvisor` nhưng dùng prompt và tool của chế độ so sánh.
   async askComparison(req, res) {
     const result = await aiService.ask({
       userId: req.user?.id || null,
@@ -27,6 +23,7 @@ class AiController {
       conversationId: req.body.conversationId,
       message: req.body.message,
       conversationType: "PRODUCT_COMPARISON",
+      productNames: req.body.productNames,
       language: req.body.language,
     });
 
