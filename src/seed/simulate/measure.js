@@ -79,6 +79,12 @@ const parseArgs = (argv) => {
       args.loo = true;
       return;
     }
+    // Cắt ngay trước lượt chuyển đổi thay vì đầu ngày, để phiên dẫn tới lượt mua còn nhìn thấy được.
+    if (raw === "--loo-session") {
+      args.loo = true;
+      args.looSession = true;
+      return;
+    }
     if (raw === "--popsweep") {
       args.popsweep = true;
       return;
@@ -371,7 +377,26 @@ const pct = (value) => `${(value * 100).toFixed(1)}%`;
  * phân biệt được "xếp hạng 1" với "xếp hạng 9" ngay cả khi HR đã bão hoà — đó là
  * lý do nó có mặt ở đây, xem README 6.4.1.
  */
-const buildLooCases = async (matched, truthByUser, activeIds) => {
+/**
+ * Mốc cắt của một ca. Mặc định là đầu ngày của lượt chuyển đổi, giấu cả phiên mua.
+ * Chế độ phiên cắt ngay trước lượt thêm giỏ hoặc mua ĐẦU TIÊN trên chính sản phẩm
+ * đó trong ngày, để lượt thêm giỏ không làm lộ đáp án cho lượt mua liền sau.
+ */
+const cutoffFor = (candidate, events, { session }) => {
+  const dayStart = startOfUtcDay(candidate.occurredAt);
+  if (!session) return dayStart;
+
+  const firstConversion = events.find(
+    (row) =>
+      row.productId === candidate.productId &&
+      ["ADD_TO_CART", "PURCHASE"].includes(row.behaviorType) &&
+      new Date(row.occurredAt) >= dayStart &&
+      new Date(row.occurredAt) <= new Date(candidate.occurredAt),
+  );
+  return new Date(firstConversion ? firstConversion.occurredAt : candidate.occurredAt);
+};
+
+const buildLooCases = async (matched, truthByUser, activeIds, { session = false } = {}) => {
   const cases = [];
   const skipped = { noConversion: 0, noValidConversion: 0 };
   let backedOff = 0;
@@ -424,7 +449,7 @@ const buildLooCases = async (matched, truthByUser, activeIds) => {
         continue;
       }
 
-      const cutoff = startOfUtcDay(candidate.occurredAt);
+      const cutoff = cutoffFor(candidate, events, { session });
       const history = events.filter((row) => new Date(row.occurredAt) < cutoff);
 
       // Không có gì để dựng hồ sơ — đo ở đây là đo đường khách mới, không phải
@@ -780,9 +805,14 @@ const looScores = (rank) =>
 
   // ── Chế độ leave-one-out theo thời gian ───────────────────────────────────
   if (args.loo) {
-    const { cases, skipped, backedOff } = await buildLooCases(matched, truthByUser, activeIds);
+    const { cases, skipped, backedOff } = await buildLooCases(matched, truthByUser, activeIds, {
+      session: Boolean(args.looSession),
+    });
 
-    console.log(`=== Leave-one-out theo thời gian · K=${args.k} · ${activeIds.size} sản phẩm ACTIVE ===\n`);
+    console.log(
+      `=== Leave-one-out theo thời gian · ${args.looSession ? "cắt ngay trước lượt chuyển đổi" : "cắt đầu ngày"}` +
+        ` · K=${args.k} · ${activeIds.size} sản phẩm ACTIVE ===\n`,
+    );
     console.log(`Dùng được: ${cases.length}/${matched.length} khách`);
     console.log(
       `  bỏ: ${skipped.noConversion} không có lượt chuyển đổi nào · ` +
@@ -815,7 +845,18 @@ const looScores = (rank) =>
 
       const looArchetypes = [...new Set(cases.map((c) => c.type))].sort();
 
-      for (const strategy of [null, ...STRATEGIES]) {
+      // Thêm một hàng hybrid tắt ý định trong phiên, tức hybrid-v2, để so trên cùng các ca.
+      const variants = [
+        { name: "HYBRID (hybrid-v3)", strategy: null },
+        { name: "HYBRID-v2 (bỏ phiên)", strategy: null, noSession: true },
+        ...STRATEGIES.map((strategy) => ({ name: strategy, strategy })),
+      ];
+      const realSessionScorer = recommendationService.scoreSessionIntent;
+
+      for (const { name, strategy, noSession } of variants) {
+        recommendationService.scoreSessionIntent = noSession
+          ? () => ({ scores: {}, reasons: {}, viewedIds: [] })
+          : realSessionScorer;
         let hit = 0;
         let rr = 0;
         let dcg = 0;
@@ -847,8 +888,9 @@ const looScores = (rank) =>
           bucket.hit += scores.hit;
         }
 
-        rows.push({ name: strategy === null ? "HYBRID (hybrid-v2)" : strategy, hit, rr, dcg, shown, perType });
+        rows.push({ name, hit, rr, dcg, shown, perType });
       }
+      recommendationService.scoreSessionIntent = realSessionScorer;
 
       let baseHit = 0;
       let baseRr = 0;
@@ -915,11 +957,13 @@ const looScores = (rank) =>
       const withTypes = rows.filter((row) => row.perType);
       const shortName = (name) =>
         ({
-          "HYBRID (hybrid-v2)": "HYBRID",
+          "HYBRID (hybrid-v3)": "HYBRID",
+          "HYBRID-v2 (bỏ phiên)": "HYBRIDv2",
           userPreference: "userPref",
           searchHistory: "search",
           purchaseHistory: "purchase",
           productSimilarity: "prodSim",
+          sessionIntent: "session",
           popularity: "popular",
         })[name] || name;
 
@@ -1065,7 +1109,7 @@ const looScores = (rank) =>
     rows.push({
       name:
         strategy === null
-          ? "HYBRID (hybrid-v2)"
+          ? "HYBRID (hybrid-v3)"
           : strategy === "categoryBaseline"
             ? "baseline: chỉ lọc danh mục"
             : strategy,
@@ -1133,7 +1177,7 @@ const looScores = (rank) =>
    */
   const shortName = (name) =>
     ({
-      "HYBRID (hybrid-v2)": "HYBRID",
+      "HYBRID (hybrid-v3)": "HYBRID",
       "baseline: chỉ lọc danh mục": "catBase",
       userPreference: "userPref",
       searchHistory: "search",

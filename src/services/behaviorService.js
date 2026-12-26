@@ -118,7 +118,15 @@ class BehaviorService {
    * "recent searches" UI and keyword analysis, `user_behaviors` is the event
    * log the recommender reads. See models.md 13.5.
    */
-  async trackSearch({ userId = null, sessionId = null, keyword, categoryId = null, filters = null, resultCount = null }) {
+  async trackSearch({
+    userId = null,
+    sessionId = null,
+    keyword,
+    categoryId = null,
+    inferredCategoryId = null,
+    filters = null,
+    resultCount = null,
+  }) {
     const trimmed = String(keyword || "").trim();
 
     if (!trimmed) {
@@ -145,8 +153,9 @@ class BehaviorService {
       userId,
       sessionId,
       behaviorType: "SEARCH",
-      categoryId,
-      metadata: { keyword: trimmed, filters, resultCount },
+      // Không chọn bộ lọc thì dùng danh mục suy ra từ kết quả, chỉ cho sự kiện, không cho lịch sử tìm kiếm.
+      categoryId: categoryId || inferredCategoryId,
+      metadata: { keyword: trimmed, filters, resultCount, ...(categoryId || !inferredCategoryId ? {} : { inferredCategory: true }) },
     });
   }
 

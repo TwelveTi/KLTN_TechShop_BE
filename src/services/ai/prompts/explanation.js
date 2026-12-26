@@ -31,6 +31,7 @@ const SIGNAL_LABELS = {
   searchHistory: "từ khoá khách đã tìm gần đây",
   purchaseHistory: "sản phẩm khách từng mua",
   productSimilarity: "sản phẩm khách đã xem",
+  sessionIntent: "sản phẩm khách vừa xem và từ khoá khách vừa tìm trong phiên này",
   popularity: "mức độ bán chạy chung",
 };
 

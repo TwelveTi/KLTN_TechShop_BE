@@ -5,6 +5,7 @@ const STRATEGIES = [
   "searchHistory",
   "purchaseHistory",
   "productSimilarity",
+  "sessionIntent",
   "popularity",
 ];
 

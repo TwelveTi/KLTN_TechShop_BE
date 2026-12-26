@@ -16,6 +16,7 @@ class ProductService {
         userId: viewer.userId || null,
         sessionId: viewer.sessionId || null,
         keyword: query.keyword,
+        inferredCategoryId: this.dominantCategoryId(rows),
         filters: { category: query.category || query.categoryId || null, brand: query.brand || null },
         resultCount: count,
       });
@@ -30,6 +31,26 @@ class ProductService {
         totalPages: Math.ceil(count / limit),
       },
     };
+  }
+
+  // Danh mục chiếm nhiều nhất trong kết quả tìm kiếm, để search không lọc vẫn vào hồ sơ sở thích.
+  dominantCategoryId(rows = []) {
+    const counts = new Map();
+    rows.forEach((row) => {
+      if (row.categoryId) counts.set(row.categoryId, (counts.get(row.categoryId) || 0) + 1);
+    });
+
+    let best = null;
+    let bestCount = 0;
+    counts.forEach((count, id) => {
+      if (count > bestCount) {
+        best = id;
+        bestCount = count;
+      }
+    });
+
+    // Kết quả trải đều nhiều danh mục thì không đoán, tránh cộng sai sở thích.
+    return bestCount * 2 > rows.length ? best : null;
   }
 
   async getProductById(id, options = {}) {

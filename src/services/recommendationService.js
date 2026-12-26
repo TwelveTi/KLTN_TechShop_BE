@@ -23,9 +23,13 @@ const PERSONAL_KEYS = ["userPreference", "searchHistory", "purchaseHistory", "pr
 
 const POPULARITY_BLEND = { weight: 0 };
 
+// Ý định trong phiên: phần trọng số dành cho những gì khách vừa xem và vừa tìm.
+// longTermShare: phần ô trong dải luôn dành cho món theo gu cũ mà phiên hiện tại không chạm tới.
+const SESSION_INTENT = { weight: 0.35, windowMinutes: 120, maxEvents: 10, includeViewed: true, longTermShare: 0.25 };
+
 // Bumped whenever the formula changes, and stored on every result. Without it,
 // numbers measured before and after a tweak are silently incomparable.
-const ALGORITHM_VERSION = "hybrid-v2";
+const ALGORITHM_VERSION = "hybrid-v3";
 
 // Which component produced a product's score, in the order a person would find
 // most convincing as an explanation.
@@ -35,6 +39,20 @@ const REASON_CODES = {
   purchaseHistory: "LIKE_WHAT_YOU_BOUGHT",
   productSimilarity: "SIMILAR_TO_VIEWED",
   popularity: "POPULAR_NOW",
+};
+
+// Đọc từ khoá trong metadata của sự kiện SEARCH; MySQL có thể trả JSON dạng chuỗi.
+const keywordOf = (event) => {
+  let metadata = event.metadata;
+  if (typeof metadata === "string") {
+    try {
+      metadata = JSON.parse(metadata);
+    } catch {
+      return null;
+    }
+  }
+  const keyword = metadata && typeof metadata.keyword === "string" ? metadata.keyword.trim() : "";
+  return keyword || null;
 };
 
 const RECENCY_WINDOW_DAYS = 90;
@@ -286,6 +304,99 @@ class RecommendationService {
     return this.normalise(scores);
   }
 
+  // ── 6. Session intent ─────────────────────────────────────────────────────
+
+  /**
+   * Điểm theo ý định trong phiên: sản phẩm giống thứ khách vừa xem và khớp từ
+   * khoá khách vừa tìm. Loại sự kiện xảy ra gần hơn thì nặng gấp đôi loại kia.
+   * Trả thêm `reasons` để thẻ gợi ý nói đúng lý do: vì vừa tìm hay vì vừa xem.
+   */
+  scoreSessionIntent(products, { events = [], similarityRows = [], taxonomy = {} } = {}) {
+    const views = [];
+    const keywords = [];
+    let firstViewAt = null;
+    let firstSearchAt = null;
+
+    events.forEach((event, index) => {
+      if (event.behaviorType === "VIEW_PRODUCT" && event.productId) {
+        if (!views.includes(event.productId)) views.push(event.productId);
+        if (firstViewAt === null) firstViewAt = index;
+      } else if (event.behaviorType === "SEARCH") {
+        const keyword = keywordOf(event);
+        if (keyword) keywords.push({ keyword });
+        if (keyword && firstSearchAt === null) firstSearchAt = index;
+      }
+    });
+
+    const viewRank = new Map(views.map((id, index) => [id, index]));
+    const viewScores = this.scoreProductSimilarity(
+      products,
+      similarityRows.filter((row) => viewRank.has(row.productId)),
+      viewRank,
+    );
+    const searchScores = this.scoreSearchHistory(products, keywords, taxonomy);
+
+    // Danh sách sự kiện đến theo thứ tự mới nhất trước, nên chỉ số nhỏ hơn là gần hơn.
+    const searchFirst = firstSearchAt !== null && (firstViewAt === null || firstSearchAt < firstViewAt);
+    const searchWeight = searchFirst ? 1 : 0.5;
+    const viewWeight = searchFirst ? 0.5 : 1;
+
+    // Chính sản phẩm vừa xem cũng được điểm, vì khách hay quay lại mua đúng món vừa xem.
+    const candidateIds = new Set(products.map((p) => p.id));
+    const selfScores = {};
+    if (SESSION_INTENT.includeViewed) {
+      views.forEach((id, index) => {
+        if (candidateIds.has(id)) selfScores[id] = 1 / (index + 1);
+      });
+    }
+
+    const raw = {};
+    const reasons = {};
+    const ids = new Set([...Object.keys(viewScores), ...Object.keys(searchScores), ...Object.keys(selfScores)]);
+    ids.forEach((id) => {
+      const fromSearch = (searchScores[id] || 0) * searchWeight;
+      // Món giống tối đa 90% điểm món vừa xem, để chính món vừa xem luôn đứng trên láng giềng của nó.
+      const fromView = (viewScores[id] || 0) * viewWeight * (SESSION_INTENT.includeViewed ? 0.9 : 1);
+      const fromSelf = (selfScores[id] || 0) * viewWeight;
+      raw[id] = fromSearch + fromView + fromSelf;
+      reasons[id] =
+        fromSelf >= Math.max(fromSearch, fromView)
+          ? "RECENTLY_VIEWED"
+          : fromSearch >= fromView
+            ? REASON_CODES.searchHistory
+            : REASON_CODES.productSimilarity;
+    });
+
+    return { scores: this.normalise(raw), reasons, viewedIds: views };
+  }
+
+  // Đọc sự kiện trong phiên và láng giềng của những sản phẩm vừa xem.
+  async loadSessionSignals({ userId, sessionId, anchor, asOf }) {
+    const events = await recommendationRepository.findSessionEvents({
+      userId,
+      sessionId,
+      since: new Date(anchor - SESSION_INTENT.windowMinutes * 60000),
+      before: asOf,
+      limit: SESSION_INTENT.maxEvents,
+    });
+
+    const viewedIds = [
+      ...new Set(events.filter((e) => e.behaviorType === "VIEW_PRODUCT" && e.productId).map((e) => e.productId)),
+    ];
+    const similarityRows = viewedIds.length > 0 ? await recommendationRepository.findSimilarToMany(viewedIds) : [];
+
+    return { events, similarityRows };
+  }
+
+  // Thẻ do ý định trong phiên dẫn đầu thì mang lý do cụ thể hơn: vừa tìm hay vừa xem.
+  applySessionReasons(ranked, sessionReasons) {
+    return ranked.map((item) =>
+      item.reasonMetadata?.dominant === "sessionIntent" && sessionReasons[item.productId]
+        ? { ...item, reasonCode: sessionReasons[item.productId] }
+        : item,
+    );
+  }
+
   // ── Hybrid ────────────────────────────────────────────────────────────────
 
   /**
@@ -320,9 +431,21 @@ class RecommendationService {
     };
 
     const active = PERSONAL_KEYS.filter(hasSignal);
+    const hasSession = hasSignal("sessionIntent");
 
     if (active.length === 0) {
-      return { popularity: 1 };
+      return hasSession ? { sessionIntent: 1 } : { popularity: 1 };
+    }
+
+    // Phiên có hoạt động thì ý định trong phiên giữ phần cố định, các thành phần
+    // còn lại chia phần còn lại theo đúng tỉ lệ cũ. Phiên trống thì như hybrid-v2.
+    if (hasSession) {
+      const base = this.resolveWeights({ ...components, sessionIntent: undefined });
+      const rest = 1 - SESSION_INTENT.weight;
+      return {
+        ...Object.fromEntries(Object.entries(base).map(([key, weight]) => [key, weight * rest])),
+        sessionIntent: SESSION_INTENT.weight,
+      };
     }
 
     const total = active.reduce((sum, key) => sum + HYBRID_WEIGHTS[key], 0);
@@ -340,6 +463,39 @@ class RecommendationService {
     blended.popularity = share;
 
     return blended;
+  }
+
+  /**
+   * Đa dạng hoá: bảo đảm top `limit` có ít nhất `longTermShare` món mà phiên không chạm tới.
+   * Món không có điểm phiên đã được xếp đúng theo gu lâu dài, nên chỉ cần lấy tiếp từ `ranked`.
+   * Thiếu bao nhiêu thì bỏ bấy nhiêu món theo phiên ở cuối top để nhường chỗ.
+   */
+  reserveLongTerm(ranked, sessionScores, limit) {
+    const slots = Math.round(limit * SESSION_INTENT.longTermShare);
+    const isLongTerm = (item) => !(sessionScores[item.productId] > 0);
+    const top = ranked.slice(0, limit);
+    const missing = slots - top.filter(isLongTerm).length;
+
+    if (slots <= 0 || missing <= 0) {
+      return ranked;
+    }
+
+    const reserve = ranked.slice(limit).filter(isLongTerm).slice(0, missing);
+    if (reserve.length === 0) {
+      return ranked;
+    }
+
+    let toDrop = reserve.length;
+    for (let i = top.length - 1; i >= 0 && toDrop > 0; i -= 1) {
+      if (!isLongTerm(top[i])) {
+        top.splice(i, 1);
+        toDrop -= 1;
+      }
+    }
+
+    return top.concat(
+      reserve.map((item) => ({ ...item, reasonMetadata: { ...item.reasonMetadata, longTermSlot: true } })),
+    );
   }
 
   combine(products, components, { excludeIds = new Set(), weights = HYBRID_WEIGHTS } = {}) {
@@ -442,6 +598,15 @@ class RecommendationService {
     // the honest answer rather than a pretend-personalised list.
     if (!userId) {
       const popularity = this.scorePopularity(products);
+
+      // Khách vãng lai vừa xem hoặc vừa tìm gì đó thì gợi ý theo phiên, vẫn không lưu.
+      const sessionResult = sessionId
+        ? await this.getForSession({ products, sessionId, popularity, limit, asOf })
+        : null;
+      if (sessionResult) {
+        return sessionResult;
+      }
+
       const ranked = this.combine(products, { popularity }).slice(0, limit);
 
       /**
@@ -483,7 +648,7 @@ class RecommendationService {
     const anchor = asOf ? asOf.getTime() : Date.now();
     const since = new Date(anchor - RECENCY_WINDOW_DAYS * 86400000);
 
-    const [profile, behaviors, keywords] = await Promise.all([
+    const [profile, behaviors, keywords, session] = await Promise.all([
       /**
        * Ở chế độ `asOf`, hồ sơ đã lưu là **hồ sơ của hôm nay** — nó được gộp từ
        * cả những hành vi sau mốc cắt, nên dùng nó là đưa đáp án cho mô hình.
@@ -498,6 +663,7 @@ class RecommendationService {
           : recommendationRepository.findProfile(userId),
       recommendationRepository.findRecentBehaviors(userId, { since, before: asOf }),
       recommendationRepository.findRecentKeywords(userId, { before: asOf }),
+      this.loadSessionSignals({ userId, sessionId, anchor, asOf }),
     ]);
 
     const productById = new Map(products.map((p) => [p.id, p]));
@@ -531,11 +697,14 @@ class RecommendationService {
         ? await recommendationRepository.findSimilarToMany(viewedIds.slice(0, 20))
         : [];
 
+    const sessionIntent = this.scoreSessionIntent(candidates, { ...session, taxonomy });
+
     const components = {
       userPreference: this.scoreUserPreference(candidates, profile),
       searchHistory: this.scoreSearchHistory(candidates, keywords, taxonomy),
       purchaseHistory: this.scorePurchaseHistory(candidates, purchasedProducts),
       productSimilarity: this.scoreProductSimilarity(candidates, similarityRows, viewedRank),
+      sessionIntent: sessionIntent.scores,
       popularity: this.scorePopularity(candidates),
     };
 
@@ -554,13 +723,21 @@ class RecommendationService {
     const weights = strategy ? { [strategy]: 1 } : this.resolveWeights(effective);
     const excludeIds = new Set(purchasedIds);
 
-    let ranked = this.combine(candidates, effective, { excludeIds, weights });
+    let ranked = this.applySessionReasons(
+      this.combine(candidates, effective, { excludeIds, weights }),
+      sessionIntent.reasons,
+    );
+
+    // Có cả phiên lẫn gu cũ thì giữ vài ô cho gu cũ, để một lượt tìm không đẩy hết sở thích lâu dài ra khỏi dải.
+    if (!strategy && weights.sessionIntent > 0 && weights.sessionIntent < 1) {
+      ranked = this.reserveLongTerm(ranked, sessionIntent.scores, limit);
+    }
 
     // A brand-new shopper produces no signal at all; fall back rather than
     // returning an empty rail.
     let usedStrategy = strategy || "hybrid";
     // Không thành phần cá nhân nào có tín hiệu thì danh sách chỉ là hàng bán chạy, phải ghi đúng như vậy.
-    const hasPersonalSignal = PERSONAL_KEYS.some((key) => weights[key] > 0);
+    const hasPersonalSignal = [...PERSONAL_KEYS, "sessionIntent"].some((key) => weights[key] > 0);
     if (!strategy && !hasPersonalSignal) {
       usedStrategy = "popularity-fallback";
     }
@@ -620,6 +797,56 @@ class RecommendationService {
       // trọng số thích ứng thì hai khách khác nhau nhận hai bộ khác nhau, và
       // ghi lại bảng chung sẽ làm log nói sai về chính phép tính vừa chạy.
       weights,
+      cached: false,
+    };
+  }
+
+  /**
+   * Gợi ý cho khách vãng lai theo những gì họ vừa xem, vừa tìm trong phiên.
+   * Trả `null` khi phiên chưa có tín hiệu, để nhánh gọi rơi về hàng bán chạy.
+   * Không lưu, cùng lý do với nhánh hàng bán chạy của khách vãng lai.
+   */
+  async getForSession({ products, sessionId, popularity, limit, asOf = null }) {
+    const anchor = asOf ? asOf.getTime() : Date.now();
+    const session = await this.loadSessionSignals({ userId: null, sessionId, anchor, asOf });
+
+    if (session.events.length === 0) {
+      return null;
+    }
+
+    const [{ tagsByProduct }, taxonomy] = await Promise.all([
+      recommendationRepository.findProductFacets(products.map((p) => p.id)),
+      recommendationRepository.findTaxonomyNames(),
+    ]);
+    const candidates = products.map((product) => ({ ...product, tagIds: tagsByProduct[product.id] || [] }));
+
+    const sessionIntent = this.scoreSessionIntent(candidates, { ...session, taxonomy });
+    if (Object.keys(sessionIntent.scores).length === 0) {
+      return null;
+    }
+
+    let ranked = this.applySessionReasons(
+      this.combine(candidates, { sessionIntent: sessionIntent.scores }, { weights: { sessionIntent: 1 } }),
+      sessionIntent.reasons,
+    );
+
+    if (ranked.length < limit) {
+      const already = new Set(ranked.map((item) => item.productId));
+      const filler = this.combine(candidates, { popularity }, { excludeIds: already, weights: { popularity: 1 } });
+      ranked = ranked.concat(
+        filler.slice(0, limit - ranked.length).map((item) => ({
+          ...item,
+          reasonMetadata: { ...item.reasonMetadata, filler: true },
+        })),
+      );
+    }
+
+    return {
+      items: await this.decorate(ranked.slice(0, limit)),
+      strategy: "session-intent",
+      algorithmVersion: ALGORITHM_VERSION,
+      personalised: true,
+      weights: { sessionIntent: 1 },
       cached: false,
     };
   }
@@ -1098,3 +1325,4 @@ module.exports = new RecommendationService();
 module.exports.HYBRID_WEIGHTS = HYBRID_WEIGHTS;
 module.exports.PERSONAL_KEYS = PERSONAL_KEYS;
 module.exports.POPULARITY_BLEND = POPULARITY_BLEND;
+module.exports.SESSION_INTENT = SESSION_INTENT;

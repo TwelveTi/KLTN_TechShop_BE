@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const service = require("../src/services/recommendationService");
-const { HYBRID_WEIGHTS, PERSONAL_KEYS, POPULARITY_BLEND } = require("../src/services/recommendationService");
+const { HYBRID_WEIGHTS, PERSONAL_KEYS, POPULARITY_BLEND, SESSION_INTENT } = require("../src/services/recommendationService");
 
 const product = (id, overrides = {}) => ({
   id,
@@ -197,7 +197,7 @@ test.describe("combine", () => {
 
   test("mỗi kết quả mang theo phiên bản thuật toán, để số đo trước và sau còn so được", () => {
     const [top] = service.combine([product("p1")], components);
-    assert.equal(top.reasonMetadata.algorithmVersion, "hybrid-v2");
+    assert.equal(top.reasonMetadata.algorithmVersion, "hybrid-v3");
   });
 });
 
@@ -234,5 +234,122 @@ test.describe("scoreSearchHistory", () => {
   test("không có lịch sử tìm kiếm thì không chấm gì", () => {
     assert.deepEqual(service.scoreSearchHistory([product("p1")], []), {});
     assert.deepEqual(service.scoreSearchHistory([product("p1")], null), {});
+  });
+});
+
+test.describe("sessionIntent", () => {
+  const search = (keyword) => ({ behaviorType: "SEARCH", productId: null, metadata: { keyword } });
+  const view = (productId) => ({ behaviorType: "VIEW_PRODUCT", productId, metadata: null });
+
+  test("phiên có tín hiệu thì ý định trong phiên giữ phần cố định, phần còn lại chia theo tỉ lệ cũ", () => {
+    const weights = service.resolveWeights({
+      userPreference: { p1: 0.9 },
+      searchHistory: { p1: 0.5 },
+      sessionIntent: { p2: 1 },
+    });
+
+    assert.ok(Math.abs(sum(weights) - 1) < 1e-9, "trọng số phải cộng lại bằng 1");
+    assert.equal(weights.sessionIntent, SESSION_INTENT.weight);
+    const rest = 1 - SESSION_INTENT.weight;
+    assert.ok(Math.abs(weights.userPreference - (0.35 / 0.6) * rest) < 1e-9);
+  });
+
+  test("chỉ có tín hiệu trong phiên thì nó chiếm toàn bộ, không rơi về hàng bán chạy", () => {
+    assert.deepEqual(service.resolveWeights({ sessionIntent: { p1: 1 } }), { sessionIntent: 1 });
+  });
+
+  test("phiên trống thì trọng số giữ y như trước", () => {
+    const components = { userPreference: { p1: 0.9 }, searchHistory: { p1: 0.5 } };
+    assert.deepEqual(service.resolveWeights({ ...components, sessionIntent: {} }), service.resolveWeights(components));
+  });
+
+  test("vừa tìm 'iphone' thì sản phẩm khớp từ khoá đứng đầu và mang lý do tìm kiếm", () => {
+    const products = [product("ip", { name: "iPhone 15" }), product("gl", { name: "Galaxy S24" })];
+    const { scores, reasons } = service.scoreSessionIntent(products, { events: [search("iphone")] });
+
+    assert.equal(scores.ip, 1);
+    assert.ok(!scores.gl);
+    assert.equal(reasons.ip, "MATCHES_YOUR_SEARCH");
+  });
+
+  test("vừa xem một sản phẩm thì láng giềng của nó được điểm và mang lý do vừa xem", () => {
+    const products = [product("a"), product("b"), product("c")];
+    const { scores, reasons } = service.scoreSessionIntent(products, {
+      events: [view("a")],
+      similarityRows: [
+        { productId: "a", similarProductId: "b", score: 0.9 },
+        { productId: "a", similarProductId: "c", score: 0.3 },
+      ],
+    });
+
+    assert.ok(scores.b > scores.c);
+    assert.equal(reasons.b, "SIMILAR_TO_VIEWED");
+  });
+
+  test("hành động gần hơn nặng hơn: vừa tìm sau khi xem thì kết quả tìm kiếm thắng", () => {
+    const products = [product("a"), product("b"), product("ip", { name: "iPhone 15" })];
+    const { scores } = service.scoreSessionIntent(products, {
+      // Mới nhất trước: tìm 'iphone' xảy ra sau lượt xem 'a'.
+      events: [search("iphone"), view("a")],
+      similarityRows: [{ productId: "a", similarProductId: "b", score: 1 }],
+    });
+
+    assert.ok(scores.ip > scores.b);
+  });
+
+  test("metadata JSON dạng chuỗi vẫn đọc được từ khoá", () => {
+    const products = [product("ip", { name: "iPhone 15" })];
+    const { scores } = service.scoreSessionIntent(products, {
+      events: [{ behaviorType: "SEARCH", metadata: JSON.stringify({ keyword: "iphone" }) }],
+    });
+    assert.equal(scores.ip, 1);
+  });
+});
+
+test.describe("sessionIntent · món vừa xem", () => {
+  const view = (productId) => ({ behaviorType: "VIEW_PRODUCT", productId, metadata: null });
+
+  test("món vừa xem tự được điểm và mang lý do vừa xem, món xem trước đó điểm thấp hơn", () => {
+    assert.equal(SESSION_INTENT.includeViewed, true, "test này giả định bật includeViewed");
+    const products = [product("a"), product("b")];
+    const { scores, reasons } = service.scoreSessionIntent(products, { events: [view("a"), view("b")] });
+
+    assert.ok(scores.a > scores.b);
+    assert.equal(reasons.a, "RECENTLY_VIEWED");
+  });
+
+  test("món vừa xem đứng trên láng giềng giống nó nhất, không hoà điểm", () => {
+    const products = [product("a"), product("b")];
+    const { scores } = service.scoreSessionIntent(products, {
+      events: [view("a")],
+      similarityRows: [{ productId: "a", similarProductId: "b", score: 0.9 }],
+    });
+
+    assert.ok(scores.a > scores.b);
+  });
+});
+
+test.describe("sessionIntent · giữ chỗ cho gu cũ", () => {
+  const item = (productId, score) => ({ productId, score, reasonCode: "X", reasonMetadata: {} });
+  // s* là món phiên chạm tới, o* là món chỉ theo gu cũ; xếp theo điểm giảm dần.
+  const ranked = [item("s1", 9), item("s2", 8), item("s3", 7), item("s4", 6), item("o1", 5), item("o2", 4), item("o3", 3)];
+  const sessionScores = { s1: 1, s2: 1, s3: 1, s4: 1 };
+
+  test("top toàn món theo phiên thì nhường ô cuối cho món theo gu cũ tốt nhất", () => {
+    assert.equal(SESSION_INTENT.longTermShare, 0.25, "test này giả định 4 ô giữ 1");
+    const small = service.reserveLongTerm(ranked, sessionScores, 4);
+
+    assert.deepEqual(small.map((x) => x.productId), ["s1", "s2", "s3", "o1"]);
+    assert.equal(small.at(-1).reasonMetadata.longTermSlot, true);
+  });
+
+  test("top đã đủ món theo gu cũ thì giữ nguyên thứ tự", () => {
+    const mixed = [item("o1", 9), item("s1", 8), item("o2", 7), item("s2", 6), item("s3", 5)];
+    assert.equal(service.reserveLongTerm(mixed, { s1: 1, s2: 1, s3: 1 }, 4), mixed);
+  });
+
+  test("không còn món theo gu cũ nào để lấy thì giữ nguyên", () => {
+    const onlySession = ranked.slice(0, 4);
+    assert.equal(service.reserveLongTerm(onlySession, sessionScores, 4), onlySession);
   });
 });

@@ -183,6 +183,25 @@ class RecommendationRepository {
     });
   }
 
+  // Lượt xem và tìm kiếm gần nhất trong phiên, theo userId hoặc sessionId của khách vãng lai.
+  findSessionEvents({ userId = null, sessionId = null, since, before = null, limit = 10 }) {
+    if (!userId && !sessionId) {
+      return Promise.resolve([]);
+    }
+
+    return db.UserBehavior.findAll({
+      where: {
+        ...(userId ? { userId } : { sessionId }),
+        behaviorType: ["VIEW_PRODUCT", "SEARCH"],
+        occurredAt: { [Op.gte]: since, ...(before ? { [Op.lt]: before } : {}) },
+      },
+      attributes: ["behaviorType", "productId", "metadata", "occurredAt"],
+      order: [["occurredAt", "DESC"]],
+      limit,
+      raw: true,
+    });
+  }
+
   findRecentKeywords(userId, { before = null, limit = 20 } = {}) {
     return db.SearchHistory.findAll({
       where: {
